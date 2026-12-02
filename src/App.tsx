@@ -1,0 +1,91 @@
+import { useEffect } from 'react';
+import { audioEngine, speechEngine } from './audio/audioEngine';
+import { HardwareScene } from './components/3d/HardwareScene';
+import { WorldScene } from './components/3d/WorldScene';
+import { ConsolePanel } from './components/ui/ConsolePanel';
+import { ControlPanel } from './components/ui/ControlPanel';
+import { HardwareHud, WorldHud } from './components/ui/Hud';
+import { TelemetryPanel } from './components/ui/TelemetryPanel';
+import { TopBar } from './components/ui/TopBar';
+import { SAMPLE_PERIOD_MS } from './engine/fusion';
+import { MetaVisionKernel } from './engine/kernel';
+import { useSimStore } from './store/useSimStore';
+
+export default function App() {
+  const view = useSimStore((state) => state.view);
+  const speechEnabled = useSimStore((state) => state.speechEnabled);
+
+  /* Bucle del firmware simulado: un tick cada 60 ms. */
+  useEffect(() => {
+    const kernel = new MetaVisionKernel();
+    const timer = window.setInterval(() => {
+      const state = useSimStore.getState();
+      if (state.paused) return;
+
+      const result = kernel.run({
+        mode: state.sensorMode,
+        manualUsCm: state.manualUsCm,
+        manualLidarCm: state.manualLidarCm,
+        batteryPct: state.batteryPct,
+      });
+
+      state.applyTelemetry(result.telemetry);
+      if (result.logs.length > 0) state.pushLogs(result.logs);
+
+      if (state.audioEnabled && result.audio) {
+        if (result.audio.kind === 'critical') audioEngine.criticalAlarm();
+        else if (result.audio.kind === 'vision' && result.audio.label) audioEngine.visionTone(result.audio.label);
+        else if (result.audio.kind === 'lowbattery') audioEngine.lowBatteryTone();
+      }
+
+      if (state.speechEnabled && result.speech) speechEngine.speak(result.speech);
+    }, SAMPLE_PERIOD_MS);
+
+    return () => {
+      window.clearInterval(timer);
+      audioEngine.dispose();
+      speechEngine.stop();
+    };
+  }, []);
+
+  useEffect(() => {
+    speechEngine.enabled = speechEnabled;
+    if (!speechEnabled) speechEngine.stop();
+  }, [speechEnabled]);
+
+  return (
+    <div className="app">
+      <TopBar />
+
+      <main className={`main ${view === 'split' ? 'is-split' : ''}`}>
+        <section className="stage">
+          {view !== 'world' && (
+            <div className="viewport">
+              <div className="vp-label">
+                <span className="vp-index">01</span> Arquitectura de hardware y lentes
+              </div>
+              <HardwareScene />
+              <HardwareHud />
+            </div>
+          )}
+
+          {view !== 'hardware' && (
+            <div className="viewport">
+              <div className="vp-label">
+                <span className="vp-index">02</span> Simulación espacial del entorno
+              </div>
+              <WorldScene />
+              <WorldHud />
+            </div>
+          )}
+        </section>
+
+        <aside className="sidebar">
+          <TelemetryPanel />
+          <ControlPanel />
+          <ConsolePanel />
+        </aside>
+      </main>
+    </div>
+  );
+}

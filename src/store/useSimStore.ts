@@ -1,0 +1,165 @@
+import { create } from 'zustand';
+import { voltageFromPct } from '../engine/fusion';
+import { live, pendingVision } from '../engine/live';
+import type { LogEntry, LogLevel, ScenarioId, Telemetry, VisionLabel } from '../engine/types';
+import { SCENARIOS } from '../engine/world';
+
+export type ViewMode = 'split' | 'hardware' | 'world';
+
+interface SimState {
+  view: ViewMode;
+  scenario: ScenarioId;
+  sensorMode: 'world' | 'manual';
+  manualUsCm: number;
+  manualLidarCm: number;
+  batteryPct: number;
+  audioEnabled: boolean;
+  speechEnabled: boolean;
+  hotspots: boolean;
+  showRays: boolean;
+  autoVision: boolean;
+  paused: boolean;
+  telemetry: Telemetry;
+  logs: LogEntry[];
+  logSeq: number;
+
+  setView: (view: ViewMode) => void;
+  applyScenario: (id: ScenarioId) => void;
+  setSensorMode: (mode: 'world' | 'manual') => void;
+  setManualUs: (cm: number) => void;
+  setManualLidar: (cm: number) => void;
+  setBattery: (pct: number) => void;
+  setAudioEnabled: (on: boolean) => void;
+  setSpeechEnabled: (on: boolean) => void;
+  setHotspots: (on: boolean) => void;
+  setShowRays: (on: boolean) => void;
+  setAutoVision: (on: boolean) => void;
+  setPaused: (on: boolean) => void;
+  applyTelemetry: (telemetry: Telemetry) => void;
+  pushLogs: (lines: { level: LogLevel; text: string }[]) => void;
+  pushLog: (level: LogLevel, text: string) => void;
+  clearLogs: () => void;
+  triggerVision: (label: VisionLabel) => void;
+}
+
+const initialTelemetry: Telemetry = {
+  level: 'idle',
+  distanceCm: 400,
+  source: '—',
+  usCm: 400,
+  lidarCm: 250,
+  threshold: '> 100 cm · libre',
+  voltage: voltageFromPct(92),
+  batteryPct: 92,
+  currentMa: 85,
+  autonomyH: 10.8,
+  latencyMs: 0,
+  queueDepth: 0,
+  vision: null,
+  visionTone: null,
+  hapticOn: false,
+  hapticPeriodMs: 0,
+  buzzerOn: false,
+  samples: 0,
+  samplePeriodMs: 60,
+};
+
+function stamp(): string {
+  const d = new Date();
+  const base = d.toLocaleTimeString('es-MX', { hour12: false });
+  return `${base}.${String(d.getMilliseconds()).padStart(3, '0')}`;
+}
+
+export const useSimStore = create<SimState>()((set, get) => ({
+  view: 'split',
+  scenario: 'inicial',
+  sensorMode: 'world',
+  manualUsCm: SCENARIOS.inicial.usCm,
+  manualLidarCm: SCENARIOS.inicial.lidarCm,
+  batteryPct: SCENARIOS.inicial.batteryPct,
+  audioEnabled: false,
+  speechEnabled: false,
+  hotspots: true,
+  showRays: true,
+  autoVision: true,
+  paused: false,
+  telemetry: initialTelemetry,
+  logs: [],
+  logSeq: 0,
+
+  setView: (view) => set({ view }),
+
+  applyScenario: (id) => {
+    const scenario = SCENARIOS[id];
+    live.player.x = scenario.player[0];
+    live.player.z = scenario.player[1];
+    live.player.heading = 0;
+    live.worldUsCm = scenario.usCm;
+    live.worldLidarCm = scenario.lidarCm;
+    set({
+      scenario: id,
+      sensorMode: 'world',
+      manualUsCm: scenario.usCm,
+      manualLidarCm: scenario.lidarCm,
+      batteryPct: scenario.batteryPct,
+    });
+    get().pushLog('sistema', `[ESCENARIO ${id === 'inicial' ? 'INICIAL' : id}] ${scenario.hint}`);
+  },
+
+  setSensorMode: (mode) => {
+    if (mode === get().sensorMode) return;
+    set({ sensorMode: mode });
+    get().pushLog(
+      'sistema',
+      mode === 'world'
+        ? '[ENTRADA] Sensores acoplados al escenario 3D (Raycaster)'
+        : '[ENTRADA] Sensores en modo manual (potenciómetros Wokwi)',
+    );
+  },
+
+  setManualUs: (cm) => set({ manualUsCm: cm, sensorMode: 'manual' }),
+  setManualLidar: (cm) => set({ manualLidarCm: cm, sensorMode: 'manual' }),
+  setBattery: (pct) => set({ batteryPct: pct }),
+
+  setAudioEnabled: (on) => {
+    set({ audioEnabled: on });
+    if (!on) set({ speechEnabled: false });
+  },
+  setSpeechEnabled: (on) => set({ speechEnabled: on }),
+  setHotspots: (on) => set({ hotspots: on }),
+  setShowRays: (on) => set({ showRays: on }),
+  setAutoVision: (on) => set({ autoVision: on }),
+  setPaused: (on) => set({ paused: on }),
+
+  applyTelemetry: (telemetry) => set({ telemetry }),
+
+  pushLogs: (lines) => {
+    if (lines.length === 0) return;
+    const seq = get().logSeq;
+    const time = stamp();
+    const entries: LogEntry[] = lines.map((line, index) => ({
+      id: seq + index + 1,
+      time,
+      level: line.level,
+      text: line.text,
+    }));
+    set((state) => ({
+      logs: [...state.logs, ...entries].slice(-160),
+      logSeq: seq + lines.length,
+    }));
+  },
+
+  pushLog: (level, text) => {
+    const seq = get().logSeq;
+    set((state) => ({
+      logs: [...state.logs, { id: seq + 1, time: stamp(), level, text }].slice(-160),
+      logSeq: seq + 1,
+    }));
+  },
+
+  clearLogs: () => set({ logs: [] }),
+
+  triggerVision: (label) => {
+    pendingVision.push(label);
+  },
+}));
