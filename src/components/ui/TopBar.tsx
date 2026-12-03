@@ -1,4 +1,4 @@
-import { audioEngine } from '../../audio/audioEngine';
+import { audioEngine, speechEngine } from '../../audio/audioEngine';
 import { useSimStore, type ViewMode } from '../../store/useSimStore';
 
 const VIEWS: { id: ViewMode; label: string }[] = [
@@ -78,7 +78,16 @@ export function TopBar() {
           className={`audio-btn ${speechEnabled ? 'is-on' : ''}`}
           disabled={!audioEnabled}
           title={audioEnabled ? 'Locución con Web Speech API' : 'Activa el audio primero'}
-          onClick={() => setSpeechEnabled(!speechEnabled)}
+          onClick={() => {
+            // Todo gesto del usuario sirve para desbloquear la Web Speech API.
+            if (speechEnabled) {
+              speechEngine.disable();
+              setSpeechEnabled(false);
+            } else {
+              speechEngine.enable();
+              setSpeechEnabled(true);
+            }
+          }}
         >
           <span className="audio-icon">{speechEnabled ? '🗣' : '…'}</span>
           Voz {speechEnabled ? 'ON' : 'OFF'}

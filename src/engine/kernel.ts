@@ -1,10 +1,13 @@
 import {
+  ANNOUNCE_ONLY,
   HAPTIC_PERIOD_MS,
   LIDAR_MAX_CM,
   LIDAR_MIN_CM,
   LOW_BATTERY_V,
   QUEUE_CAPACITY,
   SAMPLE_PERIOD_MS,
+  SIGNAL_LOG,
+  SIGNAL_SPEECH,
   US_MAX_CM,
   US_MIN_CM,
   VISION_SPEECH,
@@ -17,8 +20,8 @@ import {
   thresholdLabel,
   voltageFromPct,
 } from './fusion';
-import { live, pendingVision, type AudioRequest } from './live';
-import type { AlertLevel, SensorSource, Telemetry, VisionLabel } from './types';
+import { live, pendingVision, type AudioRequest, type VisionEvent } from './live';
+import type { AlertLevel, SensorSource, SignalColor, Telemetry, VisionLabel } from './types';
 import type { LogLine } from './types';
 
 interface KernelInput {
@@ -65,6 +68,13 @@ interface Packet {
   batteryPct: number;
 }
 
+/** Voz del semáforo: distancia en metros más el estado de la luz actual. */
+function visionSpeech(label: VisionLabel, distanceCm?: number): string {
+  if (label !== 'semaforo') return VISION_SPEECH[label];
+  const meters = Math.max(1, Math.round((distanceCm ?? 0) / 100));
+  return `Semáforo en ${meters} ${meters === 1 ? 'metro' : 'metros'}. ${SIGNAL_SPEECH[live.signalColor]}`;
+}
+
 /**
  * Firmware simulado: dos "núcleos" cooperando sobre una cola IPC y un mutex.
  *
@@ -86,6 +96,10 @@ export class MetaVisionKernel {
   private lastEnergyLogAt = 0;
   private lastCriticalToneAt = 0;
   private lowBattery = false;
+  /** Hasta cuándo siguen siendo útiles los cambios de luz del semáforo visto. */
+  private signalUntil = 0;
+  private lastSignalColor: SignalColor | null = null;
+  private readonly announcedAt = new Map<VisionLabel, number>();
 
   private vision: VisionLabel | null = null;
   private visionUntil = 0;
@@ -132,18 +146,41 @@ export class MetaVisionKernel {
     const level = fused.level;
 
     /* ---------------- Edge AI · clasificación semántica ---------------- */
-    let newVision: VisionLabel | null = null;
-    while (pendingVision.length > 0) newVision = pendingVision.shift() ?? null;
+    let event: VisionEvent | null = null;
+    while (pendingVision.length > 0) event = pendingVision.shift() ?? null;
 
-    if (newVision) {
-      this.vision = newVision;
-      this.visionUntil = now + 1400;
-      logs.push({
-        level: 'vision',
-        text: `Edge AI detecto: ${newVision}${newVision === 'objeto' ? ' (obstaculo general)' : ''}`,
-      });
-      audio = { kind: 'vision', label: newVision };
-      speech = VISION_SPEECH[newVision];
+    if (event) {
+      const label = event.label;
+      // Semáforo y cruce son avisos informativos: el canal háptico/sonoro
+      // queda reservado a la clasificación de obstáculos del manual.
+      const announceOnly = ANNOUNCE_ONLY.has(label);
+      const repeatMs = now - (this.announcedAt.get(label) ?? 0);
+      if (!announceOnly || repeatMs > 12000) {
+        this.announcedAt.set(label, now);
+        logs.push({
+          level: 'vision',
+          text: `Edge AI detecto: ${label}${label === 'objeto' ? ' (obstaculo general)' : ''}`,
+        });
+        if (announceOnly) {
+          speech = visionSpeech(label, event.distanceCm);
+          if (label === 'semaforo') {
+            this.signalUntil = now + 12000;
+            this.lastSignalColor = live.signalColor;
+          }
+        } else {
+          this.vision = label;
+          this.visionUntil = now + 1400;
+          audio = { kind: 'vision', label };
+          speech = VISION_SPEECH[label];
+        }
+      }
+    }
+
+    /* ---------------- Semáforo · cambios de luz (Edge AI visual) ---------------- */
+    if (now < this.signalUntil && live.signalColor !== this.lastSignalColor) {
+      this.lastSignalColor = live.signalColor;
+      logs.push({ level: 'vision', text: `[SEMAFORO] Luz ${live.signalColor} · ${SIGNAL_LOG[live.signalColor]}` });
+      speech = speech ?? SIGNAL_SPEECH[live.signalColor];
     }
 
     const visionActive = this.vision !== null && now < this.visionUntil;
@@ -173,15 +210,19 @@ export class MetaVisionKernel {
     const autonomyH = autonomyHours(sample.batteryPct, currentMa);
     const low = voltage < LOW_BATTERY_V;
 
+    /* El aviso al usuario habla de carga restante: el voltaje se queda en la
+       telemetría, pero la alerta y la voz usan el porcentaje. */
+    const pct = Math.round(sample.batteryPct);
+
     if (low && (!this.lowBattery || now - this.lastEnergyLogAt > 20000)) {
       logs.push({
         level: 'energia',
-        text: `[ENERGIA] Bateria baja — ${voltage.toFixed(2)} V · autonomia ${autonomyLabel(autonomyH)}`,
+        text: `[ENERGIA] Bateria baja — ${pct} % restante · autonomia ${autonomyLabel(autonomyH)}`,
       });
       this.lastEnergyLogAt = now;
       if (!this.lowBattery) {
         audio = audio ?? { kind: 'lowbattery' };
-        speech = speech ?? `Batería baja, ${voltage.toFixed(2)} voltios`;
+        speech = speech ?? `Batería baja, queda ${pct} por ciento de carga`;
       }
     }
     this.lowBattery = low;

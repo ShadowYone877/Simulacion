@@ -5,7 +5,7 @@ import * as THREE from 'three';
 import { LIDAR_MOUNT_CM, US_MOUNT_CM, clamp } from '../../engine/fusion';
 import { live, queueVision } from '../../engine/live';
 import type { ScenarioId, VisionLabel } from '../../engine/types';
-import { BASE_OBJECTS, HALL, SCENARIOS, type WorldObject } from '../../engine/world';
+import { BASE_OBJECTS, FRONT_WALL, HALL, SCENARIOS, type Ambience, type WorldObject } from '../../engine/world';
 import { useSimStore } from '../../store/useSimStore';
 
 interface SensorTag {
@@ -17,6 +17,12 @@ interface SensorTag {
 function tagFor(def: WorldObject): { mv: SensorTag } {
   return { mv: { sensor: def.sensor, vision: def.vision, label: def.label } };
 }
+
+/** Duración del ciclo completo del semáforo (s). */
+const SIGNAL_CYCLE_S = 12;
+
+/** Última posición válida del jugador: la cara de la pared de cierre + margen. */
+const FRONT_STOP_Z = FRONT_WALL.position[1] + FRONT_WALL.size[2] / 2 + 14;
 
 function tagOf(object: THREE.Object3D): SensorTag | null {
   let current: THREE.Object3D | null = object;
@@ -32,7 +38,47 @@ function tagOf(object: THREE.Object3D): SensorTag | null {
 /* Objetos del entorno                                                 */
 /* ------------------------------------------------------------------ */
 
-function ObjectMesh({ def }: { def: WorldObject }) {
+/** Cabezal del semáforo: ciclo rojo → ámbar → verde (sin setState). */
+function TrafficHead({ y, depth }: { y: number; depth: number }) {
+  const red = useRef<THREE.MeshStandardMaterial>(null);
+  const amber = useRef<THREE.MeshStandardMaterial>(null);
+  const green = useRef<THREE.MeshStandardMaterial>(null);
+
+  useFrame(({ clock }) => {
+    const t = clock.elapsedTime % SIGNAL_CYCLE_S;
+    const phase = t < 5.5 ? 0 : t < 7 ? 1 : 2;
+    // La escena publica el color; el kernel es quien lo anuncia por voz.
+    live.signalColor = phase === 0 ? 'rojo' : phase === 1 ? 'ambar' : 'verde';
+    if (red.current) red.current.emissiveIntensity = phase === 0 ? 3.4 : 0.04;
+    if (amber.current) amber.current.emissiveIntensity = phase === 1 ? 3.4 : 0.04;
+    if (green.current) green.current.emissiveIntensity = phase === 2 ? 3.4 : 0.04;
+  });
+
+  return (
+    <group position={[0, y, depth]}>
+      <mesh position={[0, 21, 0]}>
+        <sphereGeometry args={[7.5, 16, 12]} />
+        <meshStandardMaterial ref={red} color="#3b1111" emissive="#ff4d4d" emissiveIntensity={0.04} toneMapped={false} />
+      </mesh>
+      <mesh>
+        <sphereGeometry args={[7.5, 16, 12]} />
+        <meshStandardMaterial ref={amber} color="#3b2a0e" emissive="#ffb347" emissiveIntensity={0.04} toneMapped={false} />
+      </mesh>
+      <mesh position={[0, -21, 0]}>
+        <sphereGeometry args={[7.5, 16, 12]} />
+        <meshStandardMaterial ref={green} color="#0f2f21" emissive="#4be3a1" emissiveIntensity={0.04} toneMapped={false} />
+      </mesh>
+    </group>
+  );
+}
+
+interface WallLook {
+  wash: THREE.Texture;
+  color: string;
+  accent: string;
+}
+
+function ObjectMesh({ def, wall }: { def: WorldObject; wall: WallLook }) {
   const [w, h, d] = def.size;
   const color = def.color ?? '#5c6a75';
 
@@ -147,6 +193,139 @@ function ObjectMesh({ def }: { def: WorldObject }) {
           ))}
         </>
       )}
+
+      {def.kind === 'muro' && (
+        <>
+          <mesh position={[0, h / 2, 0]}>
+            <boxGeometry args={[w, h, d]} />
+            <meshStandardMaterial
+              color={wall.color}
+              emissive={wall.accent}
+              emissiveMap={wall.wash}
+              emissiveIntensity={0.42}
+              roughness={0.9}
+              metalness={0.08}
+            />
+          </mesh>
+          <mesh position={[0, 9, d / 2 + 1]}>
+            <boxGeometry args={[w - 12, 5, 2]} />
+            <meshStandardMaterial color={wall.accent} emissive={wall.accent} emissiveIntensity={0.5} toneMapped={false} />
+          </mesh>
+        </>
+      )}
+
+      {def.kind === 'semaforo' && (
+        <>
+          <mesh position={[0, h / 2, 0]}>
+            <cylinderGeometry args={[w / 2, w / 2, h, 16]} />
+            <meshStandardMaterial color={color} roughness={0.5} metalness={0.5} />
+          </mesh>
+          <mesh position={[0, h - 40, 0]}>
+            <boxGeometry args={[w + 6, 66, d + 2]} />
+            <meshStandardMaterial color="#111a21" roughness={0.55} metalness={0.35} />
+          </mesh>
+          <TrafficHead y={h - 40} depth={d / 2 + 2} />
+        </>
+      )}
+
+      {def.kind === 'senal' && (
+        <>
+          <mesh position={[0, h / 2, 0]}>
+            <cylinderGeometry args={[w / 2, w / 2 + 1, h, 12]} />
+            <meshStandardMaterial color="#8a969f" metalness={0.6} roughness={0.35} />
+          </mesh>
+          <mesh position={[0, h - 26, 0]}>
+            <boxGeometry args={[Math.max(26, w * 4), 40, 4]} />
+            <meshStandardMaterial color={color} emissive={color} emissiveIntensity={0.5} roughness={0.55} />
+          </mesh>
+          <mesh position={[0, h - 4, 0]}>
+            <sphereGeometry args={[4, 12, 10]} />
+            <meshStandardMaterial color="#eaf4ff" emissive="#cfe9ff" emissiveIntensity={1.6} toneMapped={false} />
+          </mesh>
+        </>
+      )}
+
+      {def.kind === 'marquesina' && (
+        <>
+          <mesh position={[0, h - 5, 0]}>
+            <boxGeometry args={[w, 10, d]} />
+            <meshStandardMaterial color="#33434f" roughness={0.55} metalness={0.4} />
+          </mesh>
+          <mesh position={[0, h - 14, 0]}>
+            <boxGeometry args={[w - 12, 5, d - 14]} />
+            <meshStandardMaterial color="#dfeaf2" emissive="#bfe6ff" emissiveIntensity={0.9} toneMapped={false} />
+          </mesh>
+          {[-1, 1].map((sx) => (
+            <mesh key={sx} position={[(sx * (w - 12)) / 2, h / 2, -d / 2 + 12]}>
+              <cylinderGeometry args={[3.5, 3.5, h, 10]} />
+              <meshStandardMaterial color="#7d8a94" metalness={0.6} roughness={0.4} />
+            </mesh>
+          ))}
+          <mesh position={[0, h * 0.42, d / 2 - 3]}>
+            <boxGeometry args={[w - 14, h * 0.78, 3]} />
+            <meshPhysicalMaterial color="#9fe3ff" transparent opacity={0.16} roughness={0.08} metalness={0} />
+          </mesh>
+          <mesh position={[0, 44, -d * 0.18]}>
+            <boxGeometry args={[w - 26, 6, 38]} />
+            <meshStandardMaterial color="#8a6a45" roughness={0.7} />
+          </mesh>
+        </>
+      )}
+
+      {def.kind === 'mostrador' && (
+        <>
+          <mesh position={[0, h * 0.45, 0]}>
+            <boxGeometry args={[w, h * 0.9, d * 0.8]} />
+            <meshStandardMaterial color={color} roughness={0.7} />
+          </mesh>
+          <mesh position={[0, h * 0.92, 0]}>
+            <boxGeometry args={[w + 10, 8, d * 0.9]} />
+            <meshStandardMaterial color="#e8eef4" roughness={0.35} metalness={0.2} />
+          </mesh>
+          <mesh position={[0, h + 22, -d * 0.2]}>
+            <boxGeometry args={[w * 0.7, 22, 4]} />
+            <meshStandardMaterial color="#2b7a86" emissive="#3fd6c6" emissiveIntensity={0.9} toneMapped={false} />
+          </mesh>
+        </>
+      )}
+
+      {def.kind === 'estante' && (
+        <>
+          <mesh position={[0, h / 2, -d / 2 + 4]}>
+            <boxGeometry args={[w, h, 6]} />
+            <meshStandardMaterial color="#3a4954" roughness={0.8} />
+          </mesh>
+          {[0.28, 0.54, 0.8].map((f) => (
+            <mesh key={f} position={[0, h * f, 0]}>
+              <boxGeometry args={[w - 6, 4, d - 12]} />
+              <meshStandardMaterial color="#5b6d78" roughness={0.6} metalness={0.25} />
+            </mesh>
+          ))}
+          {[0.32, 0.44, 0.6, 0.68, 0.86].map((f, i) => (
+            <mesh key={`p-${i}`} position={[i % 2 === 0 ? -w * 0.2 : w * 0.18, h * f, 8]}>
+              <boxGeometry args={[w * 0.3, 18, 16]} />
+              <meshStandardMaterial color={i % 2 === 0 ? '#b8613f' : '#3f7fb8'} roughness={0.65} />
+            </mesh>
+          ))}
+        </>
+      )}
+
+      {def.kind === 'fuente' && (
+        <>
+          <mesh position={[0, h / 2, 0]}>
+            <cylinderGeometry args={[w / 2, w / 2, h, 32]} />
+            <meshStandardMaterial color={color} roughness={0.75} />
+          </mesh>
+          <mesh position={[0, h - 5, 0]}>
+            <cylinderGeometry args={[w / 2 - 8, w / 2 - 8, 6, 32]} />
+            <meshStandardMaterial color="#4fb3c9" emissive="#2b7f92" emissiveIntensity={0.8} roughness={0.15} metalness={0.5} />
+          </mesh>
+          <mesh position={[0, h + 18, 0]}>
+            <cylinderGeometry args={[6, 10, 42, 16]} />
+            <meshStandardMaterial color="#6a7a86" roughness={0.5} metalness={0.4} />
+          </mesh>
+        </>
+      )}
     </group>
   );
 }
@@ -203,6 +382,33 @@ function PlayerRig({ playerRef }: { playerRef: React.RefObject<THREE.Group> }) {
 /* Escena del entorno                                                  */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Lavado de luz vertical pintado en el muro.
+ *
+ * Las luminarias del techo no alcanzan las paredes (en unidades de cm el
+ * decaimiento cuadrático deja la pared casi negra), y al arrimar la cámara a
+ * un muro el encuadre se llena de esa superficie. Este gradiente emisivo
+ * garantiza que el muro siempre se lea como pared iluminada.
+ */
+function makeWallWash(accent: string): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 4;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    const tint = new THREE.Color(accent);
+    const grad = ctx.createLinearGradient(0, 256, 0, 0);
+    for (const [stop, level] of [[0, 0.07], [0.3, 0.3], [0.72, 0.52], [1, 0.74]] as const) {
+      grad.addColorStop(stop, `#${tint.clone().multiplyScalar(level).getHexString()}`);
+    }
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 4, 256);
+  }
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  return texture;
+}
+
 function makeLineGeometry(rayCount: number): THREE.BufferGeometry {
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(rayCount * 6), 3));
@@ -240,6 +446,8 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
   }, []);
   const usGeometry = useMemo(() => makeLineGeometry(3), []);
   const lidarGeometry = useMemo(() => makeLineGeometry(3), []);
+  const ambience: Ambience = SCENARIOS[scenario].ambience;
+  const wallWash = useMemo(() => makeWallWash(ambience.accent), [ambience]);
 
   const keys = useRef<Set<string>>(new Set());
   const heading = useRef(0);
@@ -247,7 +455,14 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
   const pinchRef = useRef(0);
   const visionCooldown = useRef<Map<string, number>>(new Map());
 
-  const objects = useMemo(() => [...BASE_OBJECTS, ...SCENARIOS[scenario].objects], [scenario]);
+  const objects = useMemo(
+    () => [...(SCENARIOS[scenario].useBase ? BASE_OBJECTS : []), ...SCENARIOS[scenario].objects, FRONT_WALL],
+    [scenario],
+  );
+  const wallLook = useMemo<WallLook>(
+    () => ({ wash: wallWash, color: ambience.wall, accent: ambience.accent }),
+    [wallWash, ambience],
+  );
 
   /* Limpieza explícita de recursos creados a mano. */
   useEffect(
@@ -255,8 +470,9 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
       coneGeometry.dispose();
       usGeometry.dispose();
       lidarGeometry.dispose();
+      wallWash.dispose();
     },
-    [coneGeometry, usGeometry, lidarGeometry],
+    [coneGeometry, usGeometry, lidarGeometry, wallWash],
   );
 
   /* Posición inicial al cambiar de escenario. */
@@ -349,10 +565,15 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
     const nextZ = player.position.z + (fz * forwardInput + rz * strafeInput) * speed * dt;
 
     const blocked = (x: number, z: number) =>
-      objects.some((obj) => Math.abs(x - obj.position[0]) < obj.size[0] / 2 + 14 && Math.abs(z - obj.position[1]) < obj.size[2] / 2 + 14);
+      objects.some(
+        (obj) =>
+          obj.solid !== false &&
+          Math.abs(x - obj.position[0]) < obj.size[0] / 2 + 14 &&
+          Math.abs(z - obj.position[1]) < obj.size[2] / 2 + 14,
+      );
 
     if (!blocked(nextX, player.position.z)) player.position.x = clamp(nextX, -132, 132);
-    if (!blocked(player.position.x, nextZ)) player.position.z = clamp(nextZ, -2520, 240);
+    if (!blocked(player.position.x, nextZ)) player.position.z = clamp(nextZ, FRONT_STOP_Z, 240);
     player.rotation.y = h;
 
     live.player.x = player.position.x;
@@ -453,8 +674,24 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
         const last = visionCooldown.current.get(key) ?? 0;
         if (now - last > 5200) {
           visionCooldown.current.set(key, now);
-          queueVision(tag.vision);
+          queueVision(tag.vision, hit.distance);
         }
+        break;
+      }
+
+      /* Cruce peatonal: las franjas van a ras de suelo, así que el rayo
+         horizontal no las toca; se detecta por proximidad en la marcha. */
+      for (const obj of objects) {
+        if (obj.vision !== 'cruce') continue;
+        const dx = obj.position[0] - player.position.x;
+        const dz = obj.position[1] - player.position.z;
+        const ahead = dx * fx + dz * fz;
+        const lateral = dx * rx + dz * rz;
+        if (ahead <= 0 || ahead > 400 || Math.abs(lateral) > 170) continue;
+        const last = visionCooldown.current.get('cruce') ?? 0;
+        if (now - last < 5200) break;
+        visionCooldown.current.set('cruce', now);
+        queueVision('cruce', ahead);
         break;
       }
     }
@@ -521,20 +758,44 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
         {/* suelo */}
         <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0, -1200]}>
           <planeGeometry args={[320, 3000]} />
-          <meshStandardMaterial color="#0b1219" roughness={0.95} metalness={0.05} />
+          <meshStandardMaterial color={ambience.floor} emissive={ambience.glow} emissiveIntensity={1.6} roughness={0.95} metalness={0.05} />
         </mesh>
 
         {/* muros */}
         {[-160, 160].map((x) => (
           <mesh key={x} position={[x, HALL.wallHeight / 2, -1200]} userData={{ mv: { sensor: 'both', label: 'Muro' } }}>
             <boxGeometry args={[20, HALL.wallHeight, 3000]} />
-            <meshStandardMaterial color="#16232e" roughness={0.9} metalness={0.08} />
+            <meshStandardMaterial
+              color={ambience.wall}
+              emissive={ambience.accent}
+              emissiveMap={wallWash}
+              emissiveIntensity={0.42}
+              roughness={0.9}
+              metalness={0.08}
+            />
           </mesh>
         ))}
-        <mesh position={[0, HALL.wallHeight / 2, -2700]} userData={{ mv: { sensor: 'both', label: 'Muro frontal' } }}>
-          <boxGeometry args={[340, HALL.wallHeight, 20]} />
-          <meshStandardMaterial color="#14202a" roughness={0.9} />
-        </mesh>
+
+        {/* guía luminosa + pilastras: el muro no se apaga al arrimarse la cámara */}
+        {[-148, 148].map((x) => (
+          <group key={`wall-${x}`}>
+            <mesh position={[x, 9, -1200]}>
+              <boxGeometry args={[4, 5, 2980]} />
+              <meshStandardMaterial color={ambience.accent} emissive={ambience.accent} emissiveIntensity={0.5} toneMapped={false} />
+            </mesh>
+            {Array.from({ length: 8 }).map((_, i) => (
+              <mesh key={i} position={[x, HALL.wallHeight / 2, 100 - i * 400]}>
+                <boxGeometry args={[6, HALL.wallHeight, 16]} />
+                <meshStandardMaterial
+                  color={ambience.wall}
+                  emissive={ambience.glow}
+                  emissiveIntensity={1.4}
+                  roughness={0.85}
+                />
+              </mesh>
+            ))}
+          </group>
+        ))}
 
         {/* luminarias */}
         {Array.from({ length: 8 }).map((_, i) => (
@@ -543,12 +804,12 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
               <boxGeometry args={[110, 4, 22]} />
               <meshStandardMaterial color="#dff3ff" emissive="#bfe8ff" emissiveIntensity={2.4} toneMapped={false} />
             </mesh>
-            <pointLight position={[0, -8, 0]} intensity={95} distance={420} decay={2} color="#cfe9ff" />
+            <pointLight position={[0, -8, 0]} intensity={95} distance={420} decay={2} color={ambience.accent} />
           </group>
         ))}
 
         {objects.map((def) => (
-          <ObjectMesh key={def.id} def={def} />
+          <ObjectMesh key={def.id} def={def} wall={wallLook} />
         ))}
       </group>
 
@@ -594,15 +855,19 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
 export function WorldScene() {
   const scenario = useSimStore((state) => state.scenario);
   const showRays = useSimStore((state) => state.showRays);
+  const ambience = SCENARIOS[scenario].ambience;
 
   return (
     <Canvas dpr={[1, 1.7]} gl={{ antialias: true }} camera={{ position: [0, 158, 220], fov: 55, near: 1, far: 7000 }}>
-      <color attach="background" args={['#070b11']} />
-      <fog attach="fog" args={['#070b11', 700, 2700]} />
-      <ambientLight intensity={0.55} />
-      <hemisphereLight args={['#8fd0ff', '#0a1018', 0.55]} />
+      <color attach="background" args={[ambience.bg]} />
+      <fog attach="fog" args={[ambience.bg, 700, 2700]} />
+      <ambientLight intensity={ambience.ambient} />
+      <hemisphereLight args={[ambience.accent, ambience.glow, 0.7]} />
       <directionalLight position={[180, 340, 180]} intensity={1.15} color="#d6ecff" />
-      <directionalLight position={[-200, 180, -400]} intensity={0.35} color="#4be3d1" />
+      {/* Barrido lateral sobre los muros: las luminarias centrales no llegan a
+          las paredes (decaimiento cuadrático) y el muro se veía casi negro. */}
+      <directionalLight position={[-360, 240, -300]} intensity={0.95} color={ambience.accent} />
+      <directionalLight position={[360, 240, -300]} intensity={0.95} color={ambience.accent} />
       <WorldContent scenario={scenario} showRays={showRays} />
     </Canvas>
   );

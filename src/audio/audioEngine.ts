@@ -55,7 +55,7 @@ class AudioEngine {
     };
   }
 
-  /** Sirena crítica de dos tonos (25 cm – banda de peligro). */
+  /** Sirena crítica de dos tonos (40 cm – banda de peligro). */
   criticalAlarm(): void {
     this.tone(2100, 95, 'square', 0.22);
     window.setTimeout(() => this.tone(1450, 95, 'square', 0.22), 110);
@@ -80,30 +80,174 @@ class AudioEngine {
 
 export const audioEngine = new AudioEngine();
 
-/** Locución opcional en español (Web Speech API). */
+/** Vigilancia de la cola de locución. */
+const WATCHDOG_MS = 600;
+/** Un enunciado propio no debe ocupar la cola más de lo que tarda en leerse. */
+const budgetMs = (text: string): number => 4000 + text.length * 160;
+/** Pausa mínima entre avisos para no solaparlos. */
+const MIN_GAP_MS = 1400;
+/** Antigüedad máxima de un aviso en espera: si llega tarde ya no sirve. */
+const STALE_MS = 2500;
+
+/**
+ * Locución opcional en español (Web Speech API).
+ *
+ * Tres trampas de Chrome obligan a no llamar a speak() a ciegas:
+ *  1. La lista de voces llega de forma asíncrona: hablar antes deja el
+ *     enunciado mudo y sale minutos después.
+ *  2. cancel() inmediatamente antes de speak() descarta la locución.
+ *  3. La cola se atasca: `speaking`/`pending` pueden quedarse en true para
+ *     siempre, y entonces no vuelve a sonar ningún aviso.
+ *
+ * Por eso calentamos las voces en el gesto, no cancelamos por aviso, usamos
+ * una única ranura (el aviso más reciente gana, la cola nunca crece) y un
+ * vigilante periódico que desatasca la cola cuando se queda colgada.
+ */
 class SpeechEngine {
   enabled = false;
-  private lastSpoken = '';
+  private lastText = '';
+  private lastAt = 0;
+  private voice: SpeechSynthesisVoice | null = null;
+  private voicesReady = false;
+  private listenerAdded = false;
+  /** Marca de tiempo del enunciado en curso (0 si no hay ninguno propio). */
+  private startedAt = 0;
+  /** Desde cuándo la cola dice estar ocupada sin enunciado que lo explique. */
+  private stuckSince = 0;
+  private queuedText: string | null = null;
+  private queuedAt = 0;
+  private watchdog: number | null = null;
+
+  private synth(): SpeechSynthesis | null {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
+    return window.speechSynthesis;
+  }
+
+  /** Debe llamarse desde el gesto del botón: desbloquea y precarga las voces. */
+  enable(): void {
+    this.enabled = true;
+    const synth = this.synth();
+    if (!synth) return;
+    this.pickVoice();
+    if (!this.listenerAdded) {
+      this.listenerAdded = true;
+      synth.addEventListener('voiceschanged', () => this.pickVoice());
+    }
+    if (this.watchdog === null) this.watchdog = window.setInterval(() => this.guard(), WATCHDOG_MS);
+    synth.resume();
+  }
+
+  private pickVoice(): void {
+    const synth = this.synth();
+    if (!synth) return;
+    const voices = synth.getVoices();
+    if (voices.length === 0) return;
+    this.voice =
+      voices.find((v) => /^es/i.test(v.lang) && /google|m[oó]nica|paulina|sabina|helena|jorge/i.test(v.name)) ??
+      voices.find((v) => /^es/i.test(v.lang)) ??
+      null;
+    this.voicesReady = true;
+  }
+
+  /** Desatasca la cola: sin esto, un enunciado perdido la deja muda para siempre. */
+  private guard(): void {
+    const synth = this.synth();
+    if (!synth || !this.enabled) return;
+    if (synth.paused) synth.resume();
+
+    const now = performance.now();
+    if (this.startedAt > 0) {
+      if (now - this.startedAt > budgetMs(this.lastText)) this.reset();
+      return;
+    }
+    if (synth.speaking || synth.pending) {
+      // Cola fantasma: el navegador conserva el estado sin enunciado vivo.
+      if (this.stuckSince === 0) this.stuckSince = now;
+      else if (now - this.stuckSince > 1500) this.reset();
+      return;
+    }
+    this.stuckSince = 0;
+    this.flush();
+  }
+
+  private flush(): void {
+    if (!this.queuedText) return;
+    const now = performance.now();
+    if (now - this.queuedAt > STALE_MS) {
+      this.queuedText = null;
+      return;
+    }
+    if (now - this.lastAt < MIN_GAP_MS) return;
+    const text = this.queuedText;
+    this.queuedText = null;
+    this.say(text);
+  }
 
   speak(text: string): void {
     if (!this.enabled || !text) return;
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-    this.lastSpoken = text;
+    const synth = this.synth();
+    if (!synth) return;
+
+    const now = performance.now();
+    if (text === this.lastText && now - this.lastAt < 6000) return;
+    if (synth.speaking || synth.pending || now - this.lastAt < MIN_GAP_MS) {
+      // Una sola ranura: el aviso reciente sustituye al anterior.
+      this.queuedText = text;
+      this.queuedAt = now;
+      return;
+    }
+    this.say(text);
+  }
+
+  private say(text: string): void {
+    const synth = this.synth();
+    if (!synth) return;
+    if (!this.voicesReady) this.pickVoice();
+
     const utterance = new SpeechSynthesisUtterance(text);
-    utterance.lang = 'es-MX';
+    if (this.voice) utterance.voice = this.voice;
+    utterance.lang = this.voice?.lang ?? 'es-MX';
     utterance.rate = 1.05;
     utterance.pitch = 1;
     utterance.volume = 0.9;
-    window.speechSynthesis.cancel();
-    window.speechSynthesis.speak(utterance);
+    utterance.onend = () => {
+      this.startedAt = 0;
+      this.stuckSince = 0;
+      this.flush();
+    };
+    utterance.onerror = () => {
+      this.startedAt = 0;
+      this.stuckSince = 0;
+    };
+
+    this.lastText = text;
+    this.lastAt = performance.now();
+    this.startedAt = this.lastAt;
+    this.stuckSince = 0;
+    synth.speak(utterance);
   }
 
-  get last(): string {
-    return this.lastSpoken;
+  /** Libera la cola del navegador y descarta lo pendiente. */
+  private reset(): void {
+    this.startedAt = 0;
+    this.stuckSince = 0;
+    this.queuedText = null;
+    this.synth()?.cancel();
   }
 
   stop(): void {
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) window.speechSynthesis.cancel();
+    this.reset();
+    this.lastText = '';
+    this.lastAt = 0;
+  }
+
+  disable(): void {
+    this.enabled = false;
+    if (this.watchdog !== null) {
+      window.clearInterval(this.watchdog);
+      this.watchdog = null;
+    }
+    this.stop();
   }
 }
 

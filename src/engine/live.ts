@@ -1,4 +1,4 @@
-import type { AlertLevel, VisionLabel } from './types';
+import type { AlertLevel, SignalColor, VisionLabel } from './types';
 
 /**
  * Memoria compartida de la simulación ("sección crítica" del mutex).
@@ -32,13 +32,22 @@ export const live = {
   hapticOn: false,
   buzzerOn: false,
 
+  /** Color que muestra el cabezal del semáforo (lo escribe la escena 3D). */
+  signalColor: 'rojo' as SignalColor,
+
   /* jugador en el entorno 3D (cm) */
   player: { x: 0, z: 0, heading: 0 },
 };
 
-/** Eventos Edge AI disparados por la UI (consumidos por el kernel). */
-export const pendingVision: VisionLabel[] = [];
+/** Evento Edge AI: la etiqueta y, si el detector la midió, su distancia. */
+export interface VisionEvent {
+  label: VisionLabel;
+  distanceCm?: number;
+}
 
-export function queueVision(label: VisionLabel): void {
-  pendingVision.push(label);
+/** Eventos Edge AI disparados por la escena 3D o la UI (consumidos por el kernel). */
+export const pendingVision: VisionEvent[] = [];
+
+export function queueVision(label: VisionLabel, distanceCm?: number): void {
+  pendingVision.push({ label, distanceCm });
 }

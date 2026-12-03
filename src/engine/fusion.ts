@@ -1,4 +1,4 @@
-import type { AlertLevel, VisionLabel } from './types';
+import type { AlertLevel, SignalColor, VisionLabel } from './types';
 
 /* ------------------------------------------------------------------ */
 /* Parámetros del protocolo experimental (documentados en el manual)   */
@@ -44,12 +44,18 @@ export const HAPTIC_PERIOD_MS: Record<'idle' | 'preventivo' | 'critico' | 'visio
   vision: 120,
 };
 
-/** Tonos diferenciados de clasificación Edge AI. */
+/**
+ * Tonos diferenciados de clasificación Edge AI.
+ * El semáforo y el cruce son avisos informativos: reutilizan los tonos ya
+ * documentados en lugar de introducir frecuencias nuevas.
+ */
 export const VISION_TONE_HZ: Record<VisionLabel, number> = {
   objeto: 950,
   persona: 1300,
   puerta: 1300,
   escaleras: 1750,
+  semaforo: 950,
+  cruce: 1750,
 };
 
 /* ------------------------------------------------------------------ */
@@ -119,4 +125,26 @@ export const VISION_SPEECH: Record<VisionLabel, string> = {
   persona: 'Persona al frente',
   puerta: 'Puerta al frente',
   escaleras: 'Precaución, escaleras al frente',
+  semaforo: 'Semáforo al frente',
+  cruce: 'Cruce peatonal al frente, precaución',
 };
+
+/** Aviso hablado de cada estado del semáforo. */
+export const SIGNAL_SPEECH: Record<SignalColor, string> = {
+  verde: 'Luz en verde, puedes avanzar',
+  ambar: 'Amarillo, precaución',
+  rojo: 'Luz en rojo, detente',
+};
+
+/** Cola de la traza `[SEMAFORO]` de cada estado. */
+export const SIGNAL_LOG: Record<SignalColor, string> = {
+  verde: 'puedes avanzar',
+  ambar: 'precaucion',
+  rojo: 'detente',
+};
+
+/**
+ * Etiquetas que sólo se anuncian (semáforo, cruce). No ocupan el canal
+ * háptico/sonoro, reservado a la clasificación de obstáculos del manual.
+ */
+export const ANNOUNCE_ONLY: ReadonlySet<VisionLabel> = new Set<VisionLabel>(['semaforo', 'cruce']);

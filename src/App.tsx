@@ -49,8 +49,8 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    speechEngine.enabled = speechEnabled;
-    if (!speechEnabled) speechEngine.stop();
+    if (speechEnabled) speechEngine.enable();
+    else speechEngine.disable();
   }, [speechEnabled]);
 
   return (

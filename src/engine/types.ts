@@ -6,7 +6,10 @@ export type AlertLevel = 'idle' | 'preventivo' | 'critico';
 
 export type SensorSource = 'Ultrasonido' | 'LiDAR' | '—';
 
-export type VisionLabel = 'objeto' | 'persona' | 'puerta' | 'escaleras';
+export type VisionLabel = 'objeto' | 'persona' | 'puerta' | 'escaleras' | 'semaforo' | 'cruce';
+
+/** Estado de la luz del semáforo peatonal publicado por la escena 3D. */
+export type SignalColor = 'rojo' | 'ambar' | 'verde';
 
 export type ScenarioId = 'inicial' | 'A' | 'B' | 'C' | 'D';
 

@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { voltageFromPct } from '../engine/fusion';
-import { live, pendingVision } from '../engine/live';
+import { live, queueVision } from '../engine/live';
 import type { LogEntry, LogLevel, ScenarioId, Telemetry, VisionLabel } from '../engine/types';
 import { SCENARIOS } from '../engine/world';
 
@@ -160,6 +160,6 @@ export const useSimStore = create<SimState>()((set, get) => ({
   clearLogs: () => set({ logs: [] }),
 
   triggerVision: (label) => {
-    pendingVision.push(label);
+    queueVision(label);
   },
 }));
