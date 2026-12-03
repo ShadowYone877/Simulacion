@@ -10,6 +10,9 @@ const VISION_ACTIONS: { label: VisionLabel; text: string }[] = [
   { label: 'persona', text: 'referencia espacial' },
   { label: 'puerta', text: 'referencia espacial' },
   { label: 'escaleras', text: 'desnivel' },
+  // Avisos informativos: se locutan pero no ocupan el canal háptico.
+  { label: 'semaforo', text: 'aviso de luz · solo voz' },
+  { label: 'cruce', text: 'paso peatonal · solo voz' },
 ];
 
 function Toggle({

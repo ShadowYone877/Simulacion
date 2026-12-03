@@ -68,11 +68,12 @@ interface Packet {
   batteryPct: number;
 }
 
-/** Voz del semáforo: distancia en metros más el estado de la luz actual. */
+/** Voz del semáforo: distancia en metros (si se midió) más el estado de la luz. */
 function visionSpeech(label: VisionLabel, distanceCm?: number): string {
   if (label !== 'semaforo') return VISION_SPEECH[label];
-  const meters = Math.max(1, Math.round((distanceCm ?? 0) / 100));
-  return `Semáforo en ${meters} ${meters === 1 ? 'metro' : 'metros'}. ${SIGNAL_SPEECH[live.signalColor]}`;
+  const meters = distanceCm === undefined ? 0 : Math.max(1, Math.round(distanceCm / 100));
+  const where = meters > 0 ? `Semáforo en ${meters} ${meters === 1 ? 'metro' : 'metros'}` : 'Semáforo al frente';
+  return `${where}. ${SIGNAL_SPEECH[live.signalColor]}`;
 }
 
 /**
