@@ -160,6 +160,6 @@ export const useSimStore = create<SimState>()((set, get) => ({
   clearLogs: () => set({ logs: [] }),
 
   triggerVision: (label) => {
-    queueVision(label);
+    queueVision(label, undefined, true);
   },
 }));

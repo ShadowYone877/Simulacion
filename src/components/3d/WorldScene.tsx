@@ -471,6 +471,8 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
       usGeometry.dispose();
       lidarGeometry.dispose();
       wallWash.dispose();
+      // Sin escena no hay semáforo publicado: ningún color que anunciar.
+      live.signalColor = null;
     },
     [coneGeometry, usGeometry, lidarGeometry, wallWash],
   );
@@ -478,6 +480,8 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
   /* Posición inicial al cambiar de escenario. */
   useEffect(() => {
     const [x, z] = SCENARIOS[scenario].player;
+    // El color del escenario anterior no vale para éste.
+    live.signalColor = null;
     heading.current = 0;
     if (playerRef.current) {
       playerRef.current.position.set(x, 0, z);

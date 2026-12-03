@@ -32,8 +32,12 @@ export const live = {
   hapticOn: false,
   buzzerOn: false,
 
-  /** Color que muestra el cabezal del semáforo (lo escribe la escena 3D). */
-  signalColor: 'rojo' as SignalColor,
+  /**
+   * Color que muestra el cabezal del semáforo (lo escribe la escena 3D).
+   * `null` mientras no haya un semáforo publicado: sin esto, un aviso manual
+   * en un escenario sin semáforo repetiría el último color visto.
+   */
+  signalColor: null as SignalColor | null,
 
   /* jugador en el entorno 3D (cm) */
   player: { x: 0, z: 0, heading: 0 },
@@ -43,11 +47,13 @@ export const live = {
 export interface VisionEvent {
   label: VisionLabel;
   distanceCm?: number;
+  /** Disparado desde el panel: se anuncia aunque el aviso se repita. */
+  manual?: boolean;
 }
 
 /** Eventos Edge AI disparados por la escena 3D o la UI (consumidos por el kernel). */
 export const pendingVision: VisionEvent[] = [];
 
-export function queueVision(label: VisionLabel, distanceCm?: number): void {
-  pendingVision.push({ label, distanceCm });
+export function queueVision(label: VisionLabel, distanceCm?: number, manual = false): void {
+  pendingVision.push({ label, distanceCm, manual });
 }

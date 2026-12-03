@@ -68,12 +68,17 @@ interface Packet {
   batteryPct: number;
 }
 
-/** Voz del semáforo: distancia en metros (si se midió) más el estado de la luz. */
+/**
+ * Voz del semáforo: distancia en metros (si se midió) y, sólo si hay una luz
+ * publicada por la escena, el estado actual. Sin semáforo delante no se
+ * anuncia ningún color.
+ */
 function visionSpeech(label: VisionLabel, distanceCm?: number): string {
   if (label !== 'semaforo') return VISION_SPEECH[label];
   const meters = distanceCm === undefined ? 0 : Math.max(1, Math.round(distanceCm / 100));
   const where = meters > 0 ? `Semáforo en ${meters} ${meters === 1 ? 'metro' : 'metros'}` : 'Semáforo al frente';
-  return `${where}. ${SIGNAL_SPEECH[live.signalColor]}`;
+  const color = live.signalColor;
+  return color ? `${where}. ${SIGNAL_SPEECH[color]}` : where;
 }
 
 /**
@@ -156,7 +161,7 @@ export class MetaVisionKernel {
       // queda reservado a la clasificación de obstáculos del manual.
       const announceOnly = ANNOUNCE_ONLY.has(label);
       const repeatMs = now - (this.announcedAt.get(label) ?? 0);
-      if (!announceOnly || repeatMs > 12000) {
+      if (!announceOnly || repeatMs > 12000 || event.manual) {
         this.announcedAt.set(label, now);
         logs.push({
           level: 'vision',
@@ -178,10 +183,11 @@ export class MetaVisionKernel {
     }
 
     /* ---------------- Semáforo · cambios de luz (Edge AI visual) ---------------- */
-    if (now < this.signalUntil && live.signalColor !== this.lastSignalColor) {
-      this.lastSignalColor = live.signalColor;
-      logs.push({ level: 'vision', text: `[SEMAFORO] Luz ${live.signalColor} · ${SIGNAL_LOG[live.signalColor]}` });
-      speech = speech ?? SIGNAL_SPEECH[live.signalColor];
+    const signal = live.signalColor;
+    if (signal && now < this.signalUntil && signal !== this.lastSignalColor) {
+      this.lastSignalColor = signal;
+      logs.push({ level: 'vision', text: `[SEMAFORO] Luz ${signal} · ${SIGNAL_LOG[signal]}` });
+      speech = speech ?? SIGNAL_SPEECH[signal];
     }
 
     const visionActive = this.vision !== null && now < this.visionUntil;
