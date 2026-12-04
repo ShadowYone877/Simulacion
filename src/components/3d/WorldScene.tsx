@@ -2,24 +2,26 @@ import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { Grid } from '@react-three/drei';
 import { useEffect, useMemo, useRef } from 'react';
 import * as THREE from 'three';
-import { LIDAR_MOUNT_CM, US_MOUNT_CM, clamp } from '../../engine/fusion';
+import { FLOOR_MAX_CM, FLOOR_TILT_RAD, LIDAR_MOUNT_CM, US_MOUNT_CM, clamp } from '../../engine/fusion';
 import { live, queueVision } from '../../engine/live';
+import { invaderCarX, signalAt, signalLampOn } from '../../engine/signal';
 import type { ScenarioId, VisionLabel } from '../../engine/types';
-import { BASE_OBJECTS, FRONT_WALL, HALL, SCENARIOS, type Ambience, type WorldObject } from '../../engine/world';
+import { BASE_OBJECTS, FRONT_WALL, HALL, SCENARIOS, agentPose, groundHeightAt, type Ambience, type WorldObject } from '../../engine/world';
 import { useSimStore } from '../../store/useSimStore';
 
 interface SensorTag {
+  id?: string;
   sensor: 'us' | 'lidar' | 'both';
   vision?: VisionLabel;
   label?: string;
 }
 
 function tagFor(def: WorldObject): { mv: SensorTag } {
-  return { mv: { sensor: def.sensor, vision: def.vision, label: def.label } };
+  return { mv: { id: def.id, sensor: def.sensor, vision: def.vision, label: def.label } };
 }
 
-/** Duración del ciclo completo del semáforo (s). */
-const SIGNAL_CYCLE_S = 12;
+/** Fuera de escena el auto se aparca detrás del muro, lejos de los rayos. */
+const CAR_PARKED_OFFSET = 2400;
 
 /** Última posición válida del jugador: la cara de la pared de cierre + margen. */
 const FRONT_STOP_Z = FRONT_WALL.position[1] + FRONT_WALL.size[2] / 2 + 14;
@@ -45,13 +47,13 @@ function TrafficHead({ y, depth }: { y: number; depth: number }) {
   const green = useRef<THREE.MeshStandardMaterial>(null);
 
   useFrame(({ clock }) => {
-    const t = clock.elapsedTime % SIGNAL_CYCLE_S;
-    const phase = t < 5.5 ? 0 : t < 7 ? 1 : 2;
-    // La escena publica el color; el kernel es quien lo anuncia por voz.
-    live.signalColor = phase === 0 ? 'rojo' : phase === 1 ? 'ambar' : 'verde';
-    if (red.current) red.current.emissiveIntensity = phase === 0 ? 3.4 : 0.04;
-    if (amber.current) amber.current.emissiveIntensity = phase === 1 ? 3.4 : 0.04;
-    if (green.current) green.current.emissiveIntensity = phase === 2 ? 3.4 : 0.04;
+    // Mismo reloj que la telemetría (WorldContent publica el estado al kernel).
+    const t = clock.elapsedTime;
+    const { color, flashing } = signalAt(t);
+    const greenLit = color === 'verde' && (!flashing || signalLampOn(t));
+    if (red.current) red.current.emissiveIntensity = color === 'rojo' ? 3.4 : 0.04;
+    if (amber.current) amber.current.emissiveIntensity = 0.04;
+    if (green.current) green.current.emissiveIntensity = greenLit ? 3.4 : 0.04;
   });
 
   return (
@@ -78,12 +80,87 @@ interface WallLook {
   accent: string;
 }
 
+/** Auto que invade el cruce: se mueve en X con el reloj del semáforo. */
+function InvaderCar({ def }: { def: WorldObject }) {
+  const ref = useRef<THREE.Group>(null);
+  useFrame(({ clock }) => {
+    if (!ref.current) return;
+    const x = invaderCarX(clock.elapsedTime, def.position[0]);
+    ref.current.position.x = x === null ? CAR_PARKED_OFFSET : x - def.position[0];
+  });
+  return (
+    <group ref={ref}>
+      <CarBody def={def} />
+    </group>
+  );
+}
+
+/** Carrocería de un auto orientado a lo largo de X (faros hacia −X). */
+function CarBody({ def }: { def: WorldObject }) {
+  const [w, h, d] = def.size;
+  return (
+    <group>
+      <mesh position={[0, h * 0.32, 0]}>
+        <boxGeometry args={[w, h * 0.5, d]} />
+        <meshStandardMaterial color={def.color ?? '#8a2f2f'} roughness={0.45} metalness={0.4} />
+      </mesh>
+      <mesh position={[-w * 0.05, h * 0.75, 0]}>
+        <boxGeometry args={[w * 0.5, h * 0.4, d * 0.9]} />
+        <meshPhysicalMaterial color="#1c2a33" roughness={0.15} metalness={0.3} />
+      </mesh>
+      {[-1, 1].map((sx) =>
+        [-1, 1].map((sz) => (
+          <mesh key={`${sx}${sz}`} position={[sx * w * 0.32, 18, sz * d * 0.46]} rotation={[Math.PI / 2, 0, 0]}>
+            <cylinderGeometry args={[18, 18, 14, 18]} />
+            <meshStandardMaterial color="#0d0f11" roughness={0.9} />
+          </mesh>
+        )),
+      )}
+      <mesh position={[-w / 2 - 1, h * 0.38, 0]}>
+        <boxGeometry args={[2, 10, d * 0.7]} />
+        <meshStandardMaterial color="#fff6d8" emissive="#fff1c2" emissiveIntensity={1.4} toneMapped={false} />
+      </mesh>
+    </group>
+  );
+}
+
 function ObjectMesh({ def, wall }: { def: WorldObject; wall: WallLook }) {
   const [w, h, d] = def.size;
   const color = def.color ?? '#5c6a75';
+  const moverRef = useRef<THREE.Group>(null);
+  const bodyRef = useRef<THREE.Group>(null);
+
+  /* Agentes móviles: la pose sale de su propio reloj (WorldContent lo
+     detiene cuando el usuario está delante, para que cedan el paso). */
+  useFrame(() => {
+    if (!def.path || !moverRef.current) return;
+    const t = live.agentTime.get(def.id) ?? 0;
+    const pose = agentPose(def, t);
+    moverRef.current.position.set(pose.x, def.elevation ?? 0, pose.z);
+    // Los autos se modelan a lo largo de X; las personas giran hacia donde caminan.
+    moverRef.current.rotation.y = def.kind === 'vehiculo' ? pose.heading - Math.PI / 2 : pose.heading;
+    if (bodyRef.current) bodyRef.current.position.y = pose.moving && def.kind === 'persona' ? Math.abs(Math.sin(t * 7)) * 2.4 : 0;
+  });
+
+  if (def.kind === 'vehiculo' && def.path) {
+    return (
+      <group ref={moverRef} position={[def.position[0], 0, def.position[1]]} userData={tagFor(def)}>
+        <CarBody def={def} />
+      </group>
+    );
+  }
+
+  if (def.kind === 'vehiculo') {
+    return (
+      <group position={[def.position[0], 0, def.position[1]]} userData={tagFor(def)}>
+        <InvaderCar def={def} />
+      </group>
+    );
+  }
 
   return (
-    <group position={[def.position[0], 0, def.position[1]]} userData={tagFor(def)}>
+    <group ref={moverRef} position={[def.position[0], def.elevation ?? 0, def.position[1]]} userData={tagFor(def)}>
+      <group ref={bodyRef}>
       {def.kind === 'caja' && (
         <mesh position={[0, h / 2, 0]}>
           <boxGeometry args={[w, h, d]} />
@@ -310,6 +387,41 @@ function ObjectMesh({ def, wall }: { def: WorldObject; wall: WallLook }) {
         </>
       )}
 
+      {(def.kind === 'bache' || def.kind === 'hoyo') && (
+        <>
+          {/* Mancha oscura a ras de suelo: el hueco real lo modela `floor`. */}
+          <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.6, 0]} scale={[w / 2, d / 2, 1]}>
+            <circleGeometry args={[1, 28]} />
+            <meshStandardMaterial color={color} roughness={1} />
+          </mesh>
+          <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.7, 0]} scale={[w / 2, d / 2, 1]}>
+            <ringGeometry args={[0.9, 1, 28]} />
+            <meshStandardMaterial color={def.kind === 'hoyo' ? '#4a5056' : '#2a2f33'} roughness={0.9} />
+          </mesh>
+        </>
+      )}
+
+      {def.kind === 'roca' && (
+        <mesh position={[0, h / 2, 0]} scale={[w / 2, h / 2, d / 2]}>
+          <dodecahedronGeometry args={[1, 0]} />
+          <meshStandardMaterial color={color} roughness={0.95} flatShading />
+        </mesh>
+      )}
+
+      {def.kind === 'desnivel' && (
+        <>
+          <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.5, 0]}>
+            <planeGeometry args={[w, d]} />
+            <meshStandardMaterial color={color} roughness={1} />
+          </mesh>
+          {/* Canto de la banqueta pintado en el borde cercano. */}
+          <mesh position={[0, 1, d / 2]}>
+            <boxGeometry args={[w, 2, 8]} />
+            <meshStandardMaterial color="#d9c27a" roughness={0.7} />
+          </mesh>
+        </>
+      )}
+
       {def.kind === 'fuente' && (
         <>
           <mesh position={[0, h / 2, 0]}>
@@ -326,6 +438,61 @@ function ObjectMesh({ def, wall }: { def: WorldObject; wall: WallLook }) {
           </mesh>
         </>
       )}
+
+      {def.kind === 'letrero' && (
+        <>
+          {[-1, 1].map((sx) => (
+            <mesh key={sx} position={[sx * w * 0.38, h + 40, 0]}>
+              <cylinderGeometry args={[0.6, 0.6, 80, 6]} />
+              <meshStandardMaterial color="#8d99a3" metalness={0.7} roughness={0.4} />
+            </mesh>
+          ))}
+          <mesh position={[0, h / 2, 0]}>
+            <boxGeometry args={[w, h, d]} />
+            <meshStandardMaterial color={color} emissive={color} emissiveIntensity={0.45} roughness={0.5} />
+          </mesh>
+          <mesh position={[0, h / 2, d / 2 + 0.6]}>
+            <boxGeometry args={[w * 0.7, h * 0.28, 0.6]} />
+            <meshStandardMaterial color="#eaf4ff" emissive="#cfe9ff" emissiveIntensity={0.8} toneMapped={false} />
+          </mesh>
+        </>
+      )}
+
+      {def.kind === 'toldo' && (
+        <>
+          <mesh position={[0, h / 2, 0]} rotation={[0.12, 0, 0]}>
+            <boxGeometry args={[w, h, d]} />
+            <meshStandardMaterial color={color} roughness={0.8} side={THREE.DoubleSide} />
+          </mesh>
+          {Array.from({ length: 6 }).map((_, k) => (
+            <mesh key={k} position={[-w / 2 + (k + 0.5) * (w / 6), -4, d / 2 - 2]}>
+              <boxGeometry args={[w / 6 - 3, 10, 2]} />
+              <meshStandardMaterial color={k % 2 === 0 ? '#e8e2d4' : color} roughness={0.8} />
+            </mesh>
+          ))}
+        </>
+      )}
+
+      {def.kind === 'rama' && (
+        <>
+          <mesh position={[0, h * 0.35, 0]} rotation={[0, 0, Math.PI / 2 - 0.08]}>
+            <cylinderGeometry args={[3, 5.5, w, 8]} />
+            <meshStandardMaterial color={color} roughness={0.95} />
+          </mesh>
+          {[
+            [w * 0.42, h * 0.5, 0, 22],
+            [w * 0.18, h * 0.7, 10, 18],
+            [w * 0.3, h * 0.2, -12, 16],
+            [-w * 0.05, h * 0.6, 4, 14],
+          ].map(([x, y, z, r], k) => (
+            <mesh key={k} position={[x, y, z]}>
+              <sphereGeometry args={[r, 12, 10]} />
+              <meshStandardMaterial color={k % 2 === 0 ? '#2f6b4f' : '#3f845f'} roughness={0.9} />
+            </mesh>
+          ))}
+        </>
+      )}
+      </group>
     </group>
   );
 }
@@ -334,46 +501,244 @@ function ObjectMesh({ def, wall }: { def: WorldObject; wall: WallLook }) {
 /* Lentes del jugador + cono y rayos de detección                      */
 /* ------------------------------------------------------------------ */
 
+/* Proporciones del usuario (cm). Los ojos quedan a la altura del ultrasonido. */
+const HIP_Y = 86;
+const SHOULDER_Y = 131;
+const LEG_LEN = 82;
+const ARM_LEN = 54;
+/** Alcance máximo de la punta del bastón (cm desde el centro del cuerpo). */
+const CANE_REACH = 112;
+/** Media apertura del barrido del bastón (rad): cubre algo más que los hombros. */
+const CANE_SWEEP = 0.42;
+
+/** Bastón blanco: puño negro, caña blanca, franja roja y contera. */
+function WhiteCane({ caneRef, shaftRef, bandRef, tipRef }: {
+  caneRef: React.RefObject<THREE.Group>;
+  shaftRef: React.RefObject<THREE.Mesh>;
+  bandRef: React.RefObject<THREE.Mesh>;
+  tipRef: React.RefObject<THREE.Mesh>;
+}) {
+  const unitShaft = useMemo(() => new THREE.CylinderGeometry(1.05, 1.05, 1, 10).translate(0, -0.5, 0), []);
+  useEffect(() => () => unitShaft.dispose(), [unitShaft]);
+  return (
+    <group ref={caneRef}>
+      <mesh ref={shaftRef} geometry={unitShaft}>
+        <meshStandardMaterial color="#f2f4f5" roughness={0.35} metalness={0.15} />
+      </mesh>
+      <mesh position={[0, -7, 0]}>
+        <cylinderGeometry args={[1.25, 1.25, 16, 12]} />
+        <meshStandardMaterial color="#15181b" roughness={0.8} />
+      </mesh>
+      <mesh ref={bandRef}>
+        <cylinderGeometry args={[1.2, 1.2, 22, 10]} />
+        <meshStandardMaterial color="#d23a3a" roughness={0.4} emissive="#5a0e0e" emissiveIntensity={0.3} />
+      </mesh>
+      <mesh ref={tipRef}>
+        <sphereGeometry args={[1.6, 12, 10]} />
+        <meshStandardMaterial color="#2b2f33" roughness={0.6} />
+      </mesh>
+    </group>
+  );
+}
+
+/**
+ * Usuario de los lentes: cuerpo con marcha animada y bastón blanco que barre
+ * en arco sincronizado con los pasos (la punta va al lado contrario del pie
+ * que avanza, técnica de dos puntos). Si los sensores bajos ven algo cerca,
+ * el bastón acorta el alcance para "tocarlo" en vez de atravesarlo.
+ */
 function PlayerRig({ playerRef }: { playerRef: React.RefObject<THREE.Group> }) {
   const ledMat = useRef<THREE.MeshStandardMaterial>(null);
+  const legL = useRef<THREE.Group>(null);
+  const legR = useRef<THREE.Group>(null);
+  const armL = useRef<THREE.Group>(null);
+  const armR = useRef<THREE.Group>(null);
+  const torso = useRef<THREE.Group>(null);
+  const caneRef = useRef<THREE.Group>(null);
+  const shaftRef = useRef<THREE.Mesh>(null);
+  const bandRef = useRef<THREE.Mesh>(null);
+  const tipRef = useRef<THREE.Mesh>(null);
 
-  useFrame(({ clock }, dt) => {
+  const motion = useRef({ x: 0, z: 0, walk: 0, phase: 0, sweep: 0, reach: CANE_REACH, init: false });
+  const tmp = useMemo(
+    () => ({
+      hand: new THREE.Vector3(),
+      tip: new THREE.Vector3(),
+      dir: new THREE.Vector3(),
+      down: new THREE.Vector3(0, -1, 0),
+      euler: new THREE.Euler(0, 0, 0, 'YXZ'),
+    }),
+    [],
+  );
+
+  useFrame((_, rawDt) => {
+    const dt = Math.min(rawDt, 0.05);
     const on = live.hapticOn || live.buzzerOn;
     if (ledMat.current) {
       ledMat.current.emissiveIntensity += ((on ? 5 : 0.15) - ledMat.current.emissiveIntensity) * (1 - Math.pow(0.002, dt));
     }
-    if (playerRef.current) {
-      const bob = Math.sin(clock.elapsedTime * 2.2) * 0.6;
-      playerRef.current.position.y = bob;
+    const player = playerRef.current;
+    if (!player) return;
+    const m = motion.current;
+
+    /* velocidad real del cuerpo → intensidad y fase de la marcha */
+    if (!m.init) {
+      m.x = player.position.x;
+      m.z = player.position.z;
+      m.init = true;
     }
+    const moved = Math.hypot(player.position.x - m.x, player.position.z - m.z);
+    m.x = player.position.x;
+    m.z = player.position.z;
+    const speed = dt > 0 && moved < 60 ? moved / dt : 0;
+    const target = clamp(speed / 195, 0, 1.6);
+    m.walk += (Math.min(target, 1) - m.walk) * (1 - Math.pow(0.004, dt));
+    m.phase += dt * Math.PI * 2 * (0.9 + 0.8 * target) * (m.walk > 0.02 ? 1 : 0);
+
+    const swing = Math.sin(m.phase) * 0.42 * m.walk;
+    if (legL.current) legL.current.rotation.x = swing;
+    if (legR.current) legR.current.rotation.x = -swing;
+    if (armL.current) armL.current.rotation.x = -swing * 0.8;
+    if (torso.current) torso.current.rotation.x = -0.05 * m.walk;
+    const bob = Math.abs(Math.sin(m.phase)) * 1.4 * m.walk;
+    player.position.y = bob;
+
+    /* barrido del bastón: sigue la marcha; en reposo vuelve al centro */
+    const sweepTarget = m.walk > 0.05 ? Math.sin(m.phase) : 0;
+    m.sweep += (sweepTarget - m.sweep) * (1 - Math.pow(0.0005, dt));
+    const near = Math.min(live.lidarCm, live.usCm);
+    m.reach += (clamp(near - 6, 45, CANE_REACH) - m.reach) * (1 - Math.pow(0.002, dt));
+    const phi = m.sweep * CANE_SWEEP;
+
+    /* brazo derecho apuntando hacia la punta; mano = hombro + brazo rotado */
+    const armPitch = 0.72;
+    const armYaw = -phi * 0.55;
+    if (armR.current) armR.current.rotation.set(armPitch, armYaw, 0, 'YXZ');
+    tmp.euler.set(armPitch, armYaw, 0, 'YXZ');
+    tmp.hand.set(0, -ARM_LEN, 0).applyEuler(tmp.euler).add(new THREE.Vector3(19, SHOULDER_Y, 7));
+
+    tmp.tip.set(Math.sin(phi) * m.reach, -bob, 7 - Math.cos(phi) * m.reach);
+    tmp.dir.subVectors(tmp.tip, tmp.hand);
+    const length = tmp.dir.length();
+    tmp.dir.normalize();
+
+    if (caneRef.current) {
+      caneRef.current.position.copy(tmp.hand);
+      caneRef.current.quaternion.setFromUnitVectors(tmp.down, tmp.dir);
+    }
+    if (shaftRef.current) shaftRef.current.scale.set(1, length, 1);
+    if (bandRef.current) bandRef.current.position.set(0, -length + 13, 0);
+    if (tipRef.current) tipRef.current.position.set(0, -length, 0);
   });
+
+  const skin = '#c9a58a';
+  const jacket = '#2f4858';
+  const pants = '#252d36';
+  const shoe = '#15191d';
 
   return (
     <group ref={playerRef}>
-      <group position={[0, US_MOUNT_CM, 0]}>
-        {[-6.4, 6.4].map((x) => (
+      {/* piernas (pivote en la cadera) */}
+      {[
+        { ref: legL, x: -8 },
+        { ref: legR, x: 8 },
+      ].map(({ ref, x }) => (
+        <group key={x} ref={ref} position={[x, HIP_Y, 7]}>
+          <mesh position={[0, -LEG_LEN / 2 + 2, 0]}>
+            <capsuleGeometry args={[6.5, LEG_LEN - 16, 4, 12]} />
+            <meshStandardMaterial color={pants} roughness={0.85} />
+          </mesh>
+          <mesh position={[0, -LEG_LEN - 1, -4]}>
+            <boxGeometry args={[10, 7, 25]} />
+            <meshStandardMaterial color={shoe} roughness={0.7} />
+          </mesh>
+          {x > 0 && (
+            /* LiDAR de corto alcance en una tobillera, a 22 cm del suelo */
+            <mesh position={[0, LIDAR_MOUNT_CM - HIP_Y, -7.5]}>
+              <boxGeometry args={[6, 3.4, 2.4]} />
+              <meshStandardMaterial color="#2a2440" emissive="#a78bfa" emissiveIntensity={0.55} roughness={0.5} metalness={0.4} />
+            </mesh>
+          )}
+        </group>
+      ))}
+
+      {/* torso, cuello y cabeza */}
+      <group ref={torso} position={[0, HIP_Y, 7]}>
+        <mesh position={[0, 24, 0]} scale={[1.15, 1, 0.72]}>
+          <capsuleGeometry args={[14, 30, 6, 16]} />
+          <meshStandardMaterial color={jacket} roughness={0.75} />
+        </mesh>
+        {/* franja reflectante */}
+        <mesh position={[0, 22, 0]} scale={[1.17, 1, 0.74]}>
+          <cylinderGeometry args={[14.2, 14.2, 3, 24, 1, true]} />
+          <meshStandardMaterial color="#d8dee3" emissive="#9fb0bb" emissiveIntensity={0.35} roughness={0.3} />
+        </mesh>
+        <mesh position={[0, 52, 0]}>
+          <cylinderGeometry args={[4.5, 5, 10, 12]} />
+          <meshStandardMaterial color={skin} roughness={0.65} />
+        </mesh>
+      </group>
+      <mesh position={[0, US_MOUNT_CM + 2, 7]} scale={[1, 1.12, 1]}>
+        <sphereGeometry args={[9.5, 22, 16]} />
+        <meshStandardMaterial color={skin} roughness={0.65} />
+      </mesh>
+      <mesh position={[0, US_MOUNT_CM + 4.5, 8.5]} scale={[1.04, 1.1, 1.06]}>
+        <sphereGeometry args={[9.6, 20, 12, 0, Math.PI * 2, 0, Math.PI * 0.52]} />
+        <meshStandardMaterial color="#2a2220" roughness={0.9} />
+      </mesh>
+
+      {/* brazo izquierdo libre */}
+      <group ref={armL} position={[-19, SHOULDER_Y, 7]}>
+        <mesh position={[0, -ARM_LEN / 2, 0]}>
+          <capsuleGeometry args={[4.5, ARM_LEN - 12, 4, 10]} />
+          <meshStandardMaterial color={jacket} roughness={0.75} />
+        </mesh>
+        <mesh position={[0, -ARM_LEN, 0]}>
+          <sphereGeometry args={[4.4, 12, 10]} />
+          <meshStandardMaterial color={skin} roughness={0.65} />
+        </mesh>
+      </group>
+      {/* brazo derecho: sostiene el bastón */}
+      <group ref={armR} position={[19, SHOULDER_Y, 7]}>
+        <mesh position={[0, -ARM_LEN / 2, 0]}>
+          <capsuleGeometry args={[4.5, ARM_LEN - 12, 4, 10]} />
+          <meshStandardMaterial color={jacket} roughness={0.75} />
+        </mesh>
+        <mesh position={[0, -ARM_LEN, 0]}>
+          <sphereGeometry args={[4.6, 12, 10]} />
+          <meshStandardMaterial color={skin} roughness={0.65} />
+        </mesh>
+      </group>
+      <WhiteCane caneRef={caneRef} shaftRef={shaftRef} bandRef={bandRef} tipRef={tipRef} />
+
+      {/* lentes MetaVision a la altura de los ojos */}
+      <group position={[0, US_MOUNT_CM, -2.6]}>
+        {[-4.6, 4.6].map((x) => (
           <mesh key={x} position={[x, 0, 0]}>
-            <boxGeometry args={[5.6, 4.0, 0.6]} />
-            <meshStandardMaterial color="#22313d" roughness={0.4} metalness={0.7} transparent opacity={0.92} />
+            <boxGeometry args={[7.2, 4.4, 0.7]} />
+            <meshStandardMaterial color="#1b2731" roughness={0.25} metalness={0.7} transparent opacity={0.94} />
           </mesh>
         ))}
         <mesh position={[0, 1.2, 0]}>
-          <boxGeometry args={[3.0, 0.6, 0.6]} />
+          <boxGeometry args={[2.4, 0.8, 0.8]} />
           <meshStandardMaterial color="#2f4353" metalness={0.8} roughness={0.3} />
         </mesh>
-        <mesh position={[0, 2.6, 0.6]}>
-          <boxGeometry args={[5.0, 1.4, 0.6]} />
+        {[-1, 1].map((sx) => (
+          <mesh key={sx} position={[sx * 8.6, 1, 6]}>
+            <boxGeometry args={[0.8, 1, 12]} />
+            <meshStandardMaterial color="#22313d" metalness={0.7} roughness={0.35} />
+          </mesh>
+        ))}
+        {/* módulo del ultrasonido y la cámara sobre el puente */}
+        <mesh position={[0, 3.2, 0.4]}>
+          <boxGeometry args={[6, 1.8, 1.2]} />
           <meshStandardMaterial color="#0f3b32" roughness={0.5} metalness={0.3} />
         </mesh>
-        <mesh position={[5.6, 2.0, -1.6]}>
+        <mesh position={[6.6, 2.4, -0.8]}>
           <sphereGeometry args={[0.9, 14, 12]} />
           <meshStandardMaterial ref={ledMat} color="#3a1010" emissive="#ff4d4d" emissiveIntensity={0.15} toneMapped={false} />
         </mesh>
       </group>
-      <mesh position={[0, LIDAR_MOUNT_CM, 1.0]}>
-        <boxGeometry args={[3.2, 2.2, 1.6]} />
-        <meshStandardMaterial color="#2a2440" emissive="#a78bfa" emissiveIntensity={0.35} roughness={0.5} metalness={0.4} />
-      </mesh>
     </group>
   );
 }
@@ -420,7 +785,7 @@ function writeRays(geometry: THREE.BufferGeometry, origin: THREE.Vector3, dirs: 
   for (let i = 0; i < dirs.length; i += 1) {
     const d = dists[i];
     attr.setXYZ(i * 2, origin.x, origin.y, origin.z);
-    attr.setXYZ(i * 2 + 1, origin.x + dirs[i].x * d, origin.y, origin.z + dirs[i].z * d);
+    attr.setXYZ(i * 2 + 1, origin.x + dirs[i].x * d, origin.y + dirs[i].y * d, origin.z + dirs[i].z * d);
   }
   attr.needsUpdate = true;
 }
@@ -435,6 +800,7 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
   const hitRef = useRef<THREE.Mesh>(null);
   const usLines = useRef<THREE.LineSegments>(null);
   const lidarLines = useRef<THREE.LineSegments>(null);
+  const floorLines = useRef<THREE.LineSegments>(null);
 
   const { camera, gl } = useThree();
   const raycaster = useMemo(() => new THREE.Raycaster(), []);
@@ -444,8 +810,9 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
     geo.rotateX(Math.PI / 2);
     return geo;
   }, []);
-  const usGeometry = useMemo(() => makeLineGeometry(3), []);
+  const usGeometry = useMemo(() => makeLineGeometry(4), []);
   const lidarGeometry = useMemo(() => makeLineGeometry(3), []);
+  const floorGeometry = useMemo(() => makeLineGeometry(3), []);
   const ambience: Ambience = SCENARIOS[scenario].ambience;
   const wallWash = useMemo(() => makeWallWash(ambience.accent), [ambience]);
 
@@ -454,11 +821,28 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
   const follow = useRef(new THREE.Vector3(0, 205, 230));
   const pinchRef = useRef(0);
   const visionCooldown = useRef<Map<string, number>>(new Map());
+  /** Último anuncio de cada objeto concreto (por id) y a qué distancia se hizo. */
+  const announced = useRef<Map<string, { at: number; distance: number }>>(new Map());
 
   const objects = useMemo(
     () => [...(SCENARIOS[scenario].useBase ? BASE_OBJECTS : []), ...SCENARIOS[scenario].objects, FRONT_WALL],
     [scenario],
   );
+  const stepZones = useMemo(() => objects.filter((obj) => obj.kind === 'desnivel'), [objects]);
+  const signals = useMemo(() => objects.filter((obj) => obj.kind === 'semaforo'), [objects]);
+  const invader = useMemo(() => objects.find((obj) => obj.kind === 'vehiculo' && !obj.path) ?? null, [objects]);
+  const agents = useMemo(() => objects.filter((obj) => obj.path), [objects]);
+  /** Rectángulo que cubren las franjas del paso de cebra (null si no hay cruce). */
+  const crosswalk = useMemo(() => {
+    const stripes = objects.filter((obj) => obj.vision === 'cruce');
+    if (stripes.length === 0) return null;
+    return {
+      x0: Math.min(...stripes.map((o) => o.position[0] - o.size[0] / 2)),
+      x1: Math.max(...stripes.map((o) => o.position[0] + o.size[0] / 2)),
+      z0: Math.min(...stripes.map((o) => o.position[1] - o.size[2] / 2)),
+      z1: Math.max(...stripes.map((o) => o.position[1] + o.size[2] / 2)),
+    };
+  }, [objects]);
   const wallLook = useMemo<WallLook>(
     () => ({ wash: wallWash, color: ambience.wall, accent: ambience.accent }),
     [wallWash, ambience],
@@ -470,11 +854,15 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
       coneGeometry.dispose();
       usGeometry.dispose();
       lidarGeometry.dispose();
+      floorGeometry.dispose();
       wallWash.dispose();
       // Sin escena no hay semáforo publicado: ningún color que anunciar.
       live.signalColor = null;
+      live.signalInView = false;
+      live.crosswalkBlocked = false;
+      live.onCrosswalk = false;
     },
-    [coneGeometry, usGeometry, lidarGeometry, wallWash],
+    [coneGeometry, usGeometry, lidarGeometry, floorGeometry, wallWash],
   );
 
   /* Posición inicial al cambiar de escenario. */
@@ -491,6 +879,8 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
     live.player.z = z;
     live.player.heading = 0;
     visionCooldown.current.clear();
+    announced.current.clear();
+    live.agentTime.clear();
   }, [scenario]);
 
   /* Teclado. */
@@ -568,9 +958,46 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
     const nextX = player.position.x + (fx * forwardInput + rx * strafeInput) * speed * dt;
     const nextZ = player.position.z + (fz * forwardInput + rz * strafeInput) * speed * dt;
 
+    /* Posición actual del auto que invade el cruce (null si no está). */
+    const carX = invader ? invaderCarX(state.clock.elapsedTime, invader.position[0]) : null;
+    const carHits = (x: number, z: number) =>
+      invader !== null &&
+      carX !== null &&
+      Math.abs(x - carX) < invader.size[0] / 2 + 14 &&
+      Math.abs(z - invader.position[1]) < invader.size[2] / 2 + 14;
+
+    /* Agentes móviles: avanzan con su propio reloj y CEDEN EL PASO (se
+       detienen) si el usuario está delante de ellos en su dirección de marcha. */
+    const poses = new Map<string, { x: number; z: number }>();
+    for (const agent of agents) {
+      const t = live.agentTime.get(agent.id) ?? 0;
+      const pose = agentPose(agent, t);
+      const mx = -Math.sin(pose.heading);
+      const mz = -Math.cos(pose.heading);
+      const ux = player.position.x - pose.x;
+      const uz = player.position.z - pose.z;
+      const along = ux * mx + uz * mz;
+      const lateral = Math.abs(ux * mz - uz * mx);
+      const reach = agent.kind === 'vehiculo' ? agent.size[0] / 2 + 160 : 85;
+      const halfWidth = (agent.kind === 'vehiculo' ? agent.size[2] : agent.size[0]) / 2 + 30;
+      const yielding = pose.moving && along > 0 && along < reach && lateral < halfWidth;
+      if (!yielding) live.agentTime.set(agent.id, t + dt);
+      poses.set(agent.id, pose);
+    }
+    const agentHits = (x: number, z: number) =>
+      agents.some((agent) => {
+        const pose = poses.get(agent.id);
+        if (!pose) return false;
+        return Math.abs(x - pose.x) < agent.size[0] / 2 + 14 && Math.abs(z - pose.z) < agent.size[2] / 2 + 14;
+      });
+
     const blocked = (x: number, z: number) =>
+      carHits(x, z) ||
+      agentHits(x, z) ||
       objects.some(
         (obj) =>
+          obj.kind !== 'vehiculo' &&
+          !obj.path &&
           obj.solid !== false &&
           Math.abs(x - obj.position[0]) < obj.size[0] / 2 + 14 &&
           Math.abs(z - obj.position[1]) < obj.size[2] / 2 + 14,
@@ -584,11 +1011,49 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
     live.player.z = player.position.z;
     live.player.heading = h;
 
+    /* ---- semáforo y paso de cebra (lo que "ve" la cámara Edge AI) ---- */
+    if (signals.length > 0) {
+      const sig = signalAt(state.clock.elapsedTime);
+      live.signalColor = sig.color;
+      live.signalFlashing = sig.flashing;
+      // El semáforo más cercano delante, a ≤ 6 m y dentro de ±35°.
+      let nearest = Infinity;
+      for (const obj of signals) {
+        const dx = obj.position[0] - player.position.x;
+        const dz = obj.position[1] - player.position.z;
+        const ahead = dx * fx + dz * fz;
+        const dist = Math.hypot(dx, dz);
+        if (ahead > 0 && dist < 600 && ahead / dist > Math.cos(0.61)) nearest = Math.min(nearest, dist);
+      }
+      live.signalInView = Number.isFinite(nearest);
+      live.signalDistanceCm = Number.isFinite(nearest) ? nearest : 0;
+    } else {
+      live.signalColor = null;
+      live.signalFlashing = false;
+      live.signalInView = false;
+    }
+    if (crosswalk) {
+      live.onCrosswalk =
+        player.position.x > crosswalk.x0 && player.position.x < crosswalk.x1 &&
+        player.position.z > crosswalk.z0 && player.position.z < crosswalk.z1;
+      live.crosswalkBlocked =
+        invader !== null &&
+        carX !== null &&
+        carX - invader.size[0] / 2 < crosswalk.x1 &&
+        carX + invader.size[0] / 2 > crosswalk.x0 &&
+        invader.position[1] - invader.size[2] / 2 < crosswalk.z1 &&
+        invader.position[1] + invader.size[2] / 2 > crosswalk.z0;
+    } else {
+      live.onCrosswalk = false;
+      live.crosswalkBlocked = false;
+    }
+
     /* ---- cámara al hombro: el desplazamiento lateral rompe la vista axial del cono ---- */
     const narrow = Math.max(0, 1 - state.size.width / Math.max(1, state.size.height));
-    const back = 230 + narrow * 195;
-    const height = 205 + narrow * 76;
-    const side = 70;
+    // Más alta y abierta que antes: el cuerpo del usuario no tapa el bastón ni el haz.
+    const back = 265 + narrow * 195;
+    const height = 240 + narrow * 76;
+    const side = 96;
     const desired = new THREE.Vector3(
       player.position.x - fx * back + rx * side,
       height,
@@ -617,12 +1082,15 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
 
     const originUs = new THREE.Vector3(player.position.x, US_MOUNT_CM, player.position.z);
     const originLidar = new THREE.Vector3(player.position.x, LIDAR_MOUNT_CM, player.position.z);
-    const usAngles = [-0.11, 0, 0.11];
-    const lidarAngles = [-0.12, 0, 0.12];
+    // El rayo central va primero: en un empate el obstáculo cuenta como "al frente".
+    // Ángulo negativo = derecha del usuario.
+    const usAngles = [0, -0.11, 0.11];
+    const lidarAngles = [0, -0.12, 0.12];
 
     const usDirs: THREE.Vector3[] = [];
     const usDists: number[] = [];
     let usMin = 400;
+    let usSide = 0;
 
     for (const angle of usAngles) {
       const dir = new THREE.Vector3(-Math.sin(h + angle), 0, -Math.cos(h + angle));
@@ -638,12 +1106,16 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
         break;
       }
       usDists.push(distance);
-      if (distance < usMin) usMin = distance;
+      if (distance < usMin) {
+        usMin = distance;
+        usSide = clamp(-angle / 0.11, -1, 1);
+      }
     }
 
     const lidarDirs: THREE.Vector3[] = [];
     const lidarDists: number[] = [];
     let lidarMin = 250;
+    let lidarSide = 0;
 
     for (const angle of lidarAngles) {
       const dir = new THREE.Vector3(-Math.sin(h + angle), 0, -Math.cos(h + angle));
@@ -659,11 +1131,73 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
         break;
       }
       lidarDists.push(distance);
-      if (distance < lidarMin) lidarMin = distance;
+      if (distance < lidarMin) {
+        lidarMin = distance;
+        lidarSide = clamp(-angle / 0.12, -1, 1);
+      }
     }
 
     live.worldUsCm = usMin;
     live.worldLidarCm = lidarMin;
+    /* Haz del ultrasonido inclinado 12° hacia arriba: el HC-SR04 abre ~±15°,
+       así que también "ve" lo que cuelga a la altura de la cabeza (ramas,
+       toldos, letreros) por donde pasan los rayos horizontales y el bastón. */
+    const upDir = new THREE.Vector3(-Math.sin(h) * Math.cos(0.21), Math.sin(0.21), -Math.cos(h) * Math.cos(0.21));
+    raycaster.set(originUs, upDir);
+    raycaster.far = 400;
+    let upDist = 400;
+    for (const hit of raycaster.intersectObject(hall, true)) {
+      const tag = tagOf(hit.object);
+      if (!tag || tag.sensor === 'lidar' || hit.distance < 3) continue;
+      upDist = hit.distance;
+      break;
+    }
+    usDirs.push(upDir);
+    usDists.push(upDist);
+    const lowMin = Math.min(usMin, lidarMin);
+    live.headObstacle = upDist < 300 && upDist + 25 < lowMin;
+    if (upDist < usMin) {
+      usMin = upDist;
+      usSide = 0;
+    }
+
+    live.obstacleSide = usMin <= lidarMin ? usSide : lidarSide;
+
+    /* ---- ToF de suelo: 3 rayos a 45° hacia abajo marchando sobre el relieve ---- */
+    // Sólo las zonas amplias (bajada a la calle) cambian la altura del usuario;
+    // en un bache o junto a una piedra el cuerpo sigue sobre la banqueta.
+    const footY = groundHeightAt(stepZones, player.position.x, player.position.z);
+    const floorOrigin = new THREE.Vector3(player.position.x, US_MOUNT_CM + footY, player.position.z);
+    const cosT = Math.cos(FLOOR_TILT_RAD);
+    const sinT = Math.sin(FLOOR_TILT_RAD);
+    const expected = US_MOUNT_CM / sinT;
+    const floorAttr = floorGeometry.getAttribute('position') as THREE.BufferAttribute;
+    let floorWorst = expected;
+    let floorSide = 0;
+    [0, -0.15, 0.15].forEach((angle, i) => {
+      const dx = -Math.sin(h + angle) * cosT;
+      const dz = -Math.cos(h + angle) * cosT;
+      let t = FLOOR_MAX_CM;
+      for (let step = 60; step <= FLOOR_MAX_CM; step += 2) {
+        const px = floorOrigin.x + dx * step;
+        const pz = floorOrigin.z + dz * step;
+        const py = floorOrigin.y - sinT * step;
+        if (py <= groundHeightAt(objects, px, pz)) {
+          t = step;
+          break;
+        }
+      }
+      // Se queda el rayo que más se aparta del suelo plano (hueco o bulto).
+      if (Math.abs(t - expected) > Math.abs(floorWorst - expected)) {
+        floorWorst = t;
+        floorSide = clamp(-angle / 0.15, -1, 1);
+      }
+      floorAttr.setXYZ(i * 2, floorOrigin.x, floorOrigin.y, floorOrigin.z);
+      floorAttr.setXYZ(i * 2 + 1, floorOrigin.x + dx * t, floorOrigin.y - sinT * t, floorOrigin.z + dz * t);
+    });
+    floorAttr.needsUpdate = true;
+    live.worldFloorCm = floorWorst;
+    live.floorSide = floorSide;
     live.worldUpdatedAt = performance.now();
 
     /* ---- Edge AI automático: objetos etiquetados a menos de 3.5 m ---- */
@@ -674,10 +1208,14 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
       for (const hit of raycaster.intersectObject(hall, true)) {
         const tag = tagOf(hit.object);
         if (!tag?.vision) continue;
-        const key = tag.label ?? tag.vision;
-        const last = visionCooldown.current.get(key) ?? 0;
-        if (now - last > 5200) {
-          visionCooldown.current.set(key, now);
+        // Cada objeto se anuncia una vez; sólo se repite si te acercas más de
+        // 1.5 m desde el último aviso o si pasaron 25 s.
+        const key = tag.id ?? tag.label ?? tag.vision;
+        const prev = announced.current.get(key);
+        const fresh =
+          !prev || now - prev.at > 25000 || (hit.distance < prev.distance - 150 && now - prev.at > 4000);
+        if (fresh) {
+          announced.current.set(key, { at: now, distance: hit.distance });
           queueVision(tag.vision, hit.distance);
         }
         break;
@@ -734,6 +1272,7 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
       writeRays(usGeometry, originUs, usDirs, usDists);
       (usLines.current.material as THREE.LineBasicMaterial).color.set('#8be9ff');
     }
+    if (floorLines.current) floorLines.current.visible = showRays;
     if (lidarLines.current) {
       lidarLines.current.visible = showRays;
       writeRays(lidarGeometry, originLidar, lidarDirs, lidarDists);
@@ -846,6 +1385,9 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
       </lineSegments>
       <lineSegments ref={lidarLines} geometry={lidarGeometry} frustumCulled={false} renderOrder={3}>
         <lineBasicMaterial color="#c4b0ff" transparent opacity={0.8} depthWrite={false} />
+      </lineSegments>
+      <lineSegments ref={floorLines} geometry={floorGeometry} frustumCulled={false} renderOrder={3}>
+        <lineBasicMaterial color="#ffc861" transparent opacity={0.85} />
       </lineSegments>
 
       <mesh ref={hitRef} position={[0, US_MOUNT_CM, -100]} renderOrder={4}>

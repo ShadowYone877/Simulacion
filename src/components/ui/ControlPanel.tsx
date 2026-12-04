@@ -1,9 +1,15 @@
-import { SAMPLE_PERIOD_MS, VISION_TONE_HZ } from '../../engine/fusion';
+import { SAMPLE_PERIOD_MS, VISION_TONE_HZ, type Verbosity } from '../../engine/fusion';
 import { SCENARIOS } from '../../engine/world';
 import type { ScenarioId, VisionLabel } from '../../engine/types';
 import { useSimStore } from '../../store/useSimStore';
 
-const PRESETS: ScenarioId[] = ['inicial', 'A', 'B', 'C', 'D'];
+const PRESETS: ScenarioId[] = ['inicial', 'A', 'B', 'C', 'D', 'E'];
+
+const VERBOSITY: { id: Verbosity; label: string; hint: string }[] = [
+  { id: 'silencioso', label: 'Silencioso', hint: 'Sólo vibración; la voz únicamente para peligro y batería' },
+  { id: 'normal', label: 'Normal', hint: 'Avisos cortos de una o dos palabras' },
+  { id: 'detallado', label: 'Detallado', hint: 'Añade la distancia a cada objeto clasificado' },
+];
 
 const VISION_ACTIONS: { label: VisionLabel; text: string }[] = [
   { label: 'objeto', text: 'obstáculo general' },
@@ -61,6 +67,12 @@ export function ControlPanel() {
   const setShowRays = useSimStore((state) => state.setShowRays);
   const setAutoVision = useSimStore((state) => state.setAutoVision);
   const setPaused = useSimStore((state) => state.setPaused);
+  const verbosity = useSimStore((state) => state.verbosity);
+  const sensorNoise = useSimStore((state) => state.sensorNoise);
+  const medianFilter = useSimStore((state) => state.medianFilter);
+  const setSensorNoise = useSimStore((state) => state.setSensorNoise);
+  const setMedianFilter = useSimStore((state) => state.setMedianFilter);
+  const setVerbosity = useSimStore((state) => state.setVerbosity);
 
   return (
     <section className="card">
@@ -81,10 +93,27 @@ export function ControlPanel() {
               title={preset.hint}
             >
               <strong>{id === 'inicial' ? 'Inicio' : id}</strong>
-              <span>{preset.name.replace(/^[A-D] · /, '')}</span>
+              <span>{preset.name.replace(/^[A-E] · /, '')}</span>
             </button>
           );
         })}
+      </div>
+
+      <div className="mode-row">
+        <span className="group-label">Detalle de voz</span>
+        <div className="segmented small" role="group" aria-label="Detalle de voz">
+          {VERBOSITY.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              className={verbosity === item.id ? 'is-active' : ''}
+              title={item.hint}
+              onClick={() => setVerbosity(item.id)}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
       </div>
 
       <div className="mode-row">
@@ -158,6 +187,14 @@ export function ControlPanel() {
           <Toggle label="Rayos 3D" checked={showRays} onChange={setShowRays} />
           <Toggle label="Auto-visión" checked={autoVision} onChange={setAutoVision} hint="detección al acercarse" />
           <Toggle label="Pausa" checked={paused} onChange={setPaused} hint="congela el kernel" />
+        </div>
+      </div>
+
+      <div className="group">
+        <span className="group-label">Sensores reales</span>
+        <div className="toggle-grid">
+          <Toggle label="Ruido real" checked={sensorNoise} onChange={setSensorNoise} hint="σ, ecos perdidos y falsos" />
+          <Toggle label="Filtro mediana" checked={medianFilter} onChange={setMedianFilter} hint="limpia picos · +60–120 ms" />
         </div>
       </div>
 

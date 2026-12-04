@@ -1,10 +1,13 @@
 import { create } from 'zustand';
-import { voltageFromPct } from '../engine/fusion';
+import { voltageFromPct, type Verbosity } from '../engine/fusion';
 import { live, queueVision } from '../engine/live';
 import type { LogEntry, LogLevel, ScenarioId, Telemetry, VisionLabel } from '../engine/types';
 import { SCENARIOS } from '../engine/world';
 
 export type ViewMode = 'split' | 'hardware' | 'world';
+
+/** Simulación de lo que percibe el usuario: normal, baja visión o ceguera total. */
+export type UserView = 'off' | 'baja' | 'ciega';
 
 interface SimState {
   view: ViewMode;
@@ -15,9 +18,13 @@ interface SimState {
   batteryPct: number;
   audioEnabled: boolean;
   speechEnabled: boolean;
+  verbosity: Verbosity;
+  userView: UserView;
   hotspots: boolean;
   showRays: boolean;
   autoVision: boolean;
+  sensorNoise: boolean;
+  medianFilter: boolean;
   paused: boolean;
   telemetry: Telemetry;
   logs: LogEntry[];
@@ -31,9 +38,13 @@ interface SimState {
   setBattery: (pct: number) => void;
   setAudioEnabled: (on: boolean) => void;
   setSpeechEnabled: (on: boolean) => void;
+  setVerbosity: (verbosity: Verbosity) => void;
+  setUserView: (view: UserView) => void;
   setHotspots: (on: boolean) => void;
   setShowRays: (on: boolean) => void;
   setAutoVision: (on: boolean) => void;
+  setSensorNoise: (on: boolean) => void;
+  setMedianFilter: (on: boolean) => void;
   setPaused: (on: boolean) => void;
   applyTelemetry: (telemetry: Telemetry) => void;
   pushLogs: (lines: { level: LogLevel; text: string }[]) => void;
@@ -54,6 +65,9 @@ const initialTelemetry: Telemetry = {
   currentMa: 85,
   autonomyH: 10.8,
   latencyMs: 0,
+  latency: { samplingMs: 0, acquisitionMs: 0, filterMs: 0, processingMs: 0, actuatorMs: 0 },
+  usRawCm: 400,
+  lidarRawCm: 250,
   queueDepth: 0,
   vision: null,
   visionTone: null,
@@ -62,6 +76,12 @@ const initialTelemetry: Telemetry = {
   buzzerOn: false,
   samples: 0,
   samplePeriodMs: 60,
+  floorCm: 212,
+  floorState: 'plano',
+  floorDeltaCm: 0,
+  headObstacle: false,
+  closingCmS: 0,
+  side: 0,
 };
 
 function stamp(): string {
@@ -79,9 +99,13 @@ export const useSimStore = create<SimState>()((set, get) => ({
   batteryPct: SCENARIOS.inicial.batteryPct,
   audioEnabled: false,
   speechEnabled: false,
+  verbosity: 'normal',
+  userView: 'off',
   hotspots: true,
   showRays: true,
   autoVision: true,
+  sensorNoise: true,
+  medianFilter: true,
   paused: false,
   telemetry: initialTelemetry,
   logs: [],
@@ -126,9 +150,27 @@ export const useSimStore = create<SimState>()((set, get) => ({
     if (!on) set({ speechEnabled: false });
   },
   setSpeechEnabled: (on) => set({ speechEnabled: on }),
+  setVerbosity: (verbosity) => set({ verbosity }),
+  setUserView: (userView) => {
+    set({ userView });
+    get().pushLog(
+      'sistema',
+      userView === 'off'
+        ? '[VISTA] Vista normal'
+        : `[VISTA] ${userView === 'ciega' ? 'Ceguera total' : 'Baja visión'}: navega con sonido y vibración`,
+    );
+  },
   setHotspots: (on) => set({ hotspots: on }),
   setShowRays: (on) => set({ showRays: on }),
   setAutoVision: (on) => set({ autoVision: on }),
+  setSensorNoise: (on) => {
+    set({ sensorNoise: on });
+    get().pushLog('sistema', on ? '[SENSORES] Ruido real activado (σ, ecos perdidos y falsos)' : '[SENSORES] Sensores ideales, sin ruido');
+  },
+  setMedianFilter: (on) => {
+    set({ medianFilter: on });
+    get().pushLog('sistema', on ? '[SENSORES] Filtro de mediana activado (US 5 · LiDAR 3 · suelo 3)' : '[SENSORES] Filtro de mediana desactivado');
+  },
   setPaused: (on) => set({ paused: on }),
 
   applyTelemetry: (telemetry) => set({ telemetry }),

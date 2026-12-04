@@ -1,0 +1,731 @@
+From ad8ea7fefaeb5b8c5d77fce9039c9c8e2f39b2d7 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 21:33:37 -0600
+Subject: [PATCH] =?UTF-8?q?ToF=20de=20suelo=20a=2045=C2=B0=20para=20baches?=
+ =?UTF-8?q?,=20hoyos,=20piedras=20y=20bajadas=20de=20banqueta?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- Sensor inclinado 45° en el puente de los lentes (3 rayos sobre el relieve)
+- Tipos nuevos: bache, hoyo, roca, desnivel; campo floor en WorldObject
+- Escenario E · Calle; bache en C; bordillos de A y C como bulto
+- Aviso sin palabras: tono que baja (hueco) o sube (bulto), con estéreo
+- Antirrebote de 2 muestras, vibración propia y fila en telemetría
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_0119nnyes7ot9yJwec1Y96EK
+---
+ src/App.tsx                          |   1 +
+ src/audio/audioEngine.ts             |  10 ++
+ src/components/3d/WorldScene.tsx     |  85 ++++++++++++++++-
+ src/components/ui/ControlPanel.tsx   |   4 +-
+ src/components/ui/TelemetryPanel.tsx |   9 ++
+ src/engine/fusion.ts                 |  36 +++++++-
+ src/engine/kernel.ts                 |  56 +++++++++++-
+ src/engine/live.ts                   |   7 +-
+ src/engine/types.ts                  |  12 ++-
+ src/engine/world.ts                  | 131 ++++++++++++++++++++++++++-
+ src/index.css                        |  19 +++-
+ src/store/useSimStore.ts             |   3 +
+ 12 files changed, 356 insertions(+), 17 deletions(-)
+
+diff --git a/src/App.tsx b/src/App.tsx
+index 61e13e4..d8ceb48 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -37,6 +37,7 @@ export default function App() {
+         const { pan = 0, closeness = 0.5 } = result.audio;
+         if (result.audio.kind === 'critical') audioEngine.criticalAlarm(pan, closeness);
+         else if (result.audio.kind === 'vision' && result.audio.label) audioEngine.visionTone(result.audio.label, pan);
++        else if (result.audio.kind === 'floor') audioEngine.floorTone(result.audio.down ?? true, pan);
+         else if (result.audio.kind === 'lowbattery') audioEngine.lowBatteryTone();
+       }
+ 
+diff --git a/src/audio/audioEngine.ts b/src/audio/audioEngine.ts
+index 0dd2360..4b45819 100644
+--- a/src/audio/audioEngine.ts
++++ b/src/audio/audioEngine.ts
+@@ -92,6 +92,16 @@ class AudioEngine {
+     this.tone(VISION_TONE_HZ[label], 140, 'sine', 0.18, pan);
+   }
+ 
++  /**
++   * Aviso de suelo sin palabras: dos notas que BAJAN para un hueco (bache,
++   * hoyo, bajada) y que SUBEN para un bulto (piedra, bordillo).
++   */
++  floorTone(down: boolean, pan = 0): void {
++    const [a, b] = down ? [700, 460] : [460, 700];
++    this.tone(a, 90, 'sine', 0.2, pan);
++    window.setTimeout(() => this.tone(b, 120, 'sine', 0.2, pan), 105);
++  }
++
+   lowBatteryTone(): void {
+     this.tone(520, 150, 'triangle', 0.18);
+     window.setTimeout(() => this.tone(390, 220, 'triangle', 0.18), 170);
+diff --git a/src/components/3d/WorldScene.tsx b/src/components/3d/WorldScene.tsx
+index 838acd6..29c4afc 100644
+--- a/src/components/3d/WorldScene.tsx
++++ b/src/components/3d/WorldScene.tsx
+@@ -2,10 +2,10 @@ import { Canvas, useFrame, useThree } from '@react-three/fiber';
+ import { Grid } from '@react-three/drei';
+ import { useEffect, useMemo, useRef } from 'react';
+ import * as THREE from 'three';
+-import { LIDAR_MOUNT_CM, US_MOUNT_CM, clamp } from '../../engine/fusion';
++import { FLOOR_MAX_CM, FLOOR_TILT_RAD, LIDAR_MOUNT_CM, US_MOUNT_CM, clamp } from '../../engine/fusion';
+ import { live, queueVision } from '../../engine/live';
+ import type { ScenarioId, VisionLabel } from '../../engine/types';
+-import { BASE_OBJECTS, FRONT_WALL, HALL, SCENARIOS, type Ambience, type WorldObject } from '../../engine/world';
++import { BASE_OBJECTS, FRONT_WALL, HALL, SCENARIOS, groundHeightAt, type Ambience, type WorldObject } from '../../engine/world';
+ import { useSimStore } from '../../store/useSimStore';
+ 
+ interface SensorTag {
+@@ -311,6 +311,41 @@ function ObjectMesh({ def, wall }: { def: WorldObject; wall: WallLook }) {
+         </>
+       )}
+ 
++      {(def.kind === 'bache' || def.kind === 'hoyo') && (
++        <>
++          {/* Mancha oscura a ras de suelo: el hueco real lo modela `floor`. */}
++          <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.6, 0]} scale={[w / 2, d / 2, 1]}>
++            <circleGeometry args={[1, 28]} />
++            <meshStandardMaterial color={color} roughness={1} />
++          </mesh>
++          <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.7, 0]} scale={[w / 2, d / 2, 1]}>
++            <ringGeometry args={[0.9, 1, 28]} />
++            <meshStandardMaterial color={def.kind === 'hoyo' ? '#4a5056' : '#2a2f33'} roughness={0.9} />
++          </mesh>
++        </>
++      )}
++
++      {def.kind === 'roca' && (
++        <mesh position={[0, h / 2, 0]} scale={[w / 2, h / 2, d / 2]}>
++          <dodecahedronGeometry args={[1, 0]} />
++          <meshStandardMaterial color={color} roughness={0.95} flatShading />
++        </mesh>
++      )}
++
++      {def.kind === 'desnivel' && (
++        <>
++          <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.5, 0]}>
++            <planeGeometry args={[w, d]} />
++            <meshStandardMaterial color={color} roughness={1} />
++          </mesh>
++          {/* Canto de la banqueta pintado en el borde cercano. */}
++          <mesh position={[0, 1, d / 2]}>
++            <boxGeometry args={[w, 2, 8]} />
++            <meshStandardMaterial color="#d9c27a" roughness={0.7} />
++          </mesh>
++        </>
++      )}
++
+       {def.kind === 'fuente' && (
+         <>
+           <mesh position={[0, h / 2, 0]}>
+@@ -436,6 +471,7 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays:
+   const hitRef = useRef<THREE.Mesh>(null);
+   const usLines = useRef<THREE.LineSegments>(null);
+   const lidarLines = useRef<THREE.LineSegments>(null);
++  const floorLines = useRef<THREE.LineSegments>(null);
+ 
+   const { camera, gl } = useThree();
+   const raycaster = useMemo(() => new THREE.Raycaster(), []);
+@@ -447,6 +483,7 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays:
+   }, []);
+   const usGeometry = useMemo(() => makeLineGeometry(3), []);
+   const lidarGeometry = useMemo(() => makeLineGeometry(3), []);
++  const floorGeometry = useMemo(() => makeLineGeometry(3), []);
+   const ambience: Ambience = SCENARIOS[scenario].ambience;
+   const wallWash = useMemo(() => makeWallWash(ambience.accent), [ambience]);
+ 
+@@ -462,6 +499,7 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays:
+     () => [...(SCENARIOS[scenario].useBase ? BASE_OBJECTS : []), ...SCENARIOS[scenario].objects, FRONT_WALL],
+     [scenario],
+   );
++  const stepZones = useMemo(() => objects.filter((obj) => obj.kind === 'desnivel'), [objects]);
+   const wallLook = useMemo<WallLook>(
+     () => ({ wash: wallWash, color: ambience.wall, accent: ambience.accent }),
+     [wallWash, ambience],
+@@ -473,11 +511,12 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays:
+       coneGeometry.dispose();
+       usGeometry.dispose();
+       lidarGeometry.dispose();
++      floorGeometry.dispose();
+       wallWash.dispose();
+       // Sin escena no hay semáforo publicado: ningún color que anunciar.
+       live.signalColor = null;
+     },
+-    [coneGeometry, usGeometry, lidarGeometry, wallWash],
++    [coneGeometry, usGeometry, lidarGeometry, floorGeometry, wallWash],
+   );
+ 
+   /* Posición inicial al cambiar de escenario. */
+@@ -679,6 +718,42 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays:
+     live.worldUsCm = usMin;
+     live.worldLidarCm = lidarMin;
+     live.obstacleSide = usMin <= lidarMin ? usSide : lidarSide;
++
++    /* ---- ToF de suelo: 3 rayos a 45° hacia abajo marchando sobre el relieve ---- */
++    // Sólo las zonas amplias (bajada a la calle) cambian la altura del usuario;
++    // en un bache o junto a una piedra el cuerpo sigue sobre la banqueta.
++    const footY = groundHeightAt(stepZones, player.position.x, player.position.z);
++    const floorOrigin = new THREE.Vector3(player.position.x, US_MOUNT_CM + footY, player.position.z);
++    const cosT = Math.cos(FLOOR_TILT_RAD);
++    const sinT = Math.sin(FLOOR_TILT_RAD);
++    const expected = US_MOUNT_CM / sinT;
++    const floorAttr = floorGeometry.getAttribute('position') as THREE.BufferAttribute;
++    let floorWorst = expected;
++    let floorSide = 0;
++    [0, -0.15, 0.15].forEach((angle, i) => {
++      const dx = -Math.sin(h + angle) * cosT;
++      const dz = -Math.cos(h + angle) * cosT;
++      let t = FLOOR_MAX_CM;
++      for (let step = 60; step <= FLOOR_MAX_CM; step += 2) {
++        const px = floorOrigin.x + dx * step;
++        const pz = floorOrigin.z + dz * step;
++        const py = floorOrigin.y - sinT * step;
++        if (py <= groundHeightAt(objects, px, pz)) {
++          t = step;
++          break;
++        }
++      }
++      // Se queda el rayo que más se aparta del suelo plano (hueco o bulto).
++      if (Math.abs(t - expected) > Math.abs(floorWorst - expected)) {
++        floorWorst = t;
++        floorSide = clamp(-angle / 0.15, -1, 1);
++      }
++      floorAttr.setXYZ(i * 2, floorOrigin.x, floorOrigin.y, floorOrigin.z);
++      floorAttr.setXYZ(i * 2 + 1, floorOrigin.x + dx * t, floorOrigin.y - sinT * t, floorOrigin.z + dz * t);
++    });
++    floorAttr.needsUpdate = true;
++    live.worldFloorCm = floorWorst;
++    live.floorSide = floorSide;
+     live.worldUpdatedAt = performance.now();
+ 
+     /* ---- Edge AI automático: objetos etiquetados a menos de 3.5 m ---- */
+@@ -753,6 +828,7 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays:
+       writeRays(usGeometry, originUs, usDirs, usDists);
+       (usLines.current.material as THREE.LineBasicMaterial).color.set('#8be9ff');
+     }
++    if (floorLines.current) floorLines.current.visible = showRays;
+     if (lidarLines.current) {
+       lidarLines.current.visible = showRays;
+       writeRays(lidarGeometry, originLidar, lidarDirs, lidarDists);
+@@ -866,6 +942,9 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays:
+       <lineSegments ref={lidarLines} geometry={lidarGeometry} frustumCulled={false} renderOrder={3}>
+         <lineBasicMaterial color="#c4b0ff" transparent opacity={0.8} depthWrite={false} />
+       </lineSegments>
++      <lineSegments ref={floorLines} geometry={floorGeometry} frustumCulled={false} renderOrder={3}>
++        <lineBasicMaterial color="#ffc861" transparent opacity={0.85} />
++      </lineSegments>
+ 
+       <mesh ref={hitRef} position={[0, US_MOUNT_CM, -100]} renderOrder={4}>
+         <ringGeometry args={[16, 24, 32]} />
+diff --git a/src/components/ui/ControlPanel.tsx b/src/components/ui/ControlPanel.tsx
+index 1246ef3..eb22fab 100644
+--- a/src/components/ui/ControlPanel.tsx
++++ b/src/components/ui/ControlPanel.tsx
+@@ -3,7 +3,7 @@ import { SCENARIOS } from '../../engine/world';
+ import type { ScenarioId, VisionLabel } from '../../engine/types';
+ import { useSimStore } from '../../store/useSimStore';
+ 
+-const PRESETS: ScenarioId[] = ['inicial', 'A', 'B', 'C', 'D'];
++const PRESETS: ScenarioId[] = ['inicial', 'A', 'B', 'C', 'D', 'E'];
+ 
+ const VERBOSITY: { id: Verbosity; label: string; hint: string }[] = [
+   { id: 'silencioso', label: 'Silencioso', hint: 'Sólo vibración; la voz únicamente para peligro y batería' },
+@@ -89,7 +89,7 @@ export function ControlPanel() {
+               title={preset.hint}
+             >
+               <strong>{id === 'inicial' ? 'Inicio' : id}</strong>
+-              <span>{preset.name.replace(/^[A-D] · /, '')}</span>
++              <span>{preset.name.replace(/^[A-E] · /, '')}</span>
+             </button>
+           );
+         })}
+diff --git a/src/components/ui/TelemetryPanel.tsx b/src/components/ui/TelemetryPanel.tsx
+index 6cc97f8..104c209 100644
+--- a/src/components/ui/TelemetryPanel.tsx
++++ b/src/components/ui/TelemetryPanel.tsx
+@@ -82,6 +82,15 @@ export function TelemetryPanel() {
+           </span>
+           <span className="sensor-val">{t.lidarCm} cm</span>
+         </div>
++        <div className="sensor-row" title="ToF inclinado 45° hacia abajo: ~212 cm en suelo plano">
++          <span className="sensor-name floor">ToF suelo · 45°</span>
++          <span className="sensor-bar">
++            <i style={{ width: `${Math.min(100, (t.floorCm / 320) * 100)}%` }} className={`bar-floor floor-${t.floorState}`} />
++          </span>
++          <span className="sensor-val">
++            {t.floorState === 'plano' ? 'plano' : `${t.floorDeltaCm > 0 ? '+' : '−'}${Math.abs(t.floorDeltaCm)} cm`}
++          </span>
++        </div>
+       </div>
+ 
+       <div className="energy">
+diff --git a/src/engine/fusion.ts b/src/engine/fusion.ts
+index 86fca79..9e940cb 100644
+--- a/src/engine/fusion.ts
++++ b/src/engine/fusion.ts
+@@ -1,4 +1,4 @@
+-import type { AlertLevel, SignalColor, VisionLabel } from './types';
++import type { AlertLevel, FloorState, SignalColor, VisionLabel } from './types';
+ 
+ /* ------------------------------------------------------------------ */
+ /* Parámetros del protocolo experimental (documentados en el manual)   */
+@@ -18,10 +18,36 @@ export const US_MAX_CM = 400;
+ export const LIDAR_MIN_CM = 20;
+ export const LIDAR_MAX_CM = 250;
+ 
++/**
++ * ToF de suelo: va en el puente de los lentes (misma altura que el ultrasonido)
++ * apuntando 45° hacia abajo. En suelo plano su rayo toca el piso unos 150 cm
++ * por delante y mide ~212 cm. Si mide MÁS hay un hueco (bache, hoyo, bajada
++ * de banqueta); si mide MENOS hay un bulto (piedra, bordillo) que el LiDAR a
++ * 22 cm de altura no alcanza a ver.
++ */
++export const FLOOR_TILT_RAD = Math.PI / 4;
++export const FLOOR_MAX_CM = 320;
++/** Margen sobre el rayo (cm). 10 cm de rayo equivalen a ~7 cm de altura. */
++export const FLOOR_TOLERANCE_CM = 10;
++
+ /** Altura de montaje de cada sensor sobre el suelo (cm). */
+ export const US_MOUNT_CM = 150;
+ export const LIDAR_MOUNT_CM = 22;
+ 
++/** Lectura esperada del ToF de suelo sobre piso plano (~212 cm). */
++export const FLOOR_EXPECTED_CM = US_MOUNT_CM / Math.sin(FLOOR_TILT_RAD);
++
++/** Clasifica la lectura del ToF de suelo y estima la altura del desnivel. */
++export function classifyFloor(rayCm: number): { state: FloorState; deltaCm: number } {
++  const deltaCm = Math.round((FLOOR_EXPECTED_CM - rayCm) * Math.sin(FLOOR_TILT_RAD));
++  if (rayCm > FLOOR_EXPECTED_CM + FLOOR_TOLERANCE_CM) return { state: 'desnivel', deltaCm };
++  if (rayCm < FLOOR_EXPECTED_CM - FLOOR_TOLERANCE_CM) return { state: 'bajo', deltaCm };
++  return { state: 'plano', deltaCm: 0 };
++}
++
++/** Distancia horizontal hasta donde el rayo de suelo toca el piso (cm). */
++export const FLOOR_AHEAD_CM = Math.round(FLOOR_EXPECTED_CM * Math.cos(FLOOR_TILT_RAD));
++
+ /* Energía: celda LiPo 3.7 V / 1000 mAh, referencia máxima 4.20 V. */
+ const CELL_CAPACITY_MAH = 1000;
+ const BATTERY_MIN_V = 3.0;
+@@ -37,8 +63,9 @@ const CURRENT_FULL_MA = 145;
+ export const QUEUE_CAPACITY = 8;
+ 
+ /** Periodos de parpadeo del actuador háptico (ms). */
+-export const HAPTIC_PERIOD_MS: Record<'idle' | 'preventivo' | 'critico' | 'vision', number> = {
++export const HAPTIC_PERIOD_MS: Record<'idle' | 'preventivo' | 'critico' | 'vision' | 'suelo', number> = {
+   idle: 0,
++  suelo: 200,
+   preventivo: 320,
+   critico: 90,
+   vision: 120,
+@@ -195,7 +222,8 @@ export const SPEECH_PRIORITY = {
+   bateria: 1,
+   vision: 2,
+   semaforo: 3,
+-  peligro: 4,
++  desnivel: 4,
++  peligro: 5,
+ } as const;
+ 
+ export type SpeechKind = keyof typeof SPEECH_PRIORITY;
+@@ -205,7 +233,7 @@ export type Verbosity = 'silencioso' | 'normal' | 'detallado';
+ 
+ /** ¿Se locuta este tipo de aviso con el nivel de detalle elegido? */
+ export function speechAllowed(kind: SpeechKind, verbosity: Verbosity): boolean {
+-  if (verbosity === 'silencioso') return kind === 'peligro' || kind === 'bateria';
++  if (verbosity === 'silencioso') return kind === 'peligro' || kind === 'desnivel' || kind === 'bateria';
+   return true;
+ }
+ 
+diff --git a/src/engine/kernel.ts b/src/engine/kernel.ts
+index a0450ad..a43ff6c 100644
+--- a/src/engine/kernel.ts
++++ b/src/engine/kernel.ts
+@@ -15,8 +15,10 @@ import {
+   VISION_SPEECH,
+   VISION_TONE_HZ,
+   autonomyHours,
++  FLOOR_EXPECTED_CM,
+   autonomyLabel,
+   clamp,
++  classifyFloor,
+   currentForState,
+   fuseDistance,
+   speechAllowed,
+@@ -27,7 +29,7 @@ import {
+   voltageFromPct,
+ } from './fusion';
+ import { live, pendingVision, type AudioRequest, type VisionEvent } from './live';
+-import type { AlertLevel, SensorSource, SignalColor, Telemetry, VisionLabel } from './types';
++import type { AlertLevel, FloorState, SensorSource, SignalColor, Telemetry, VisionLabel } from './types';
+ import type { LogLine } from './types';
+ 
+ interface KernelInput {
+@@ -125,7 +127,14 @@ export class MetaVisionKernel {
+ 
+   private vision: VisionLabel | null = null;
+   private visionUntil = 0;
+-  private hapticMode: 'idle' | 'preventivo' | 'critico' | 'vision' = 'idle';
++  private hapticMode: 'idle' | 'preventivo' | 'critico' | 'vision' | 'suelo' = 'idle';
++
++  /* ToF de suelo: estado confirmado y antirrebote de 2 muestras. */
++  private floorState: FloorState = 'plano';
++  private floorCandidate: FloorState = 'plano';
++  private floorCandidateCount = 0;
++  private floorClearedAt = 0;
++  private lastFloorHazard: FloorState = 'plano';
+   private phaseStart = 0;
+ 
+   /* Movimiento del usuario (sólo en el escenario 3D). */
+@@ -201,6 +210,42 @@ export class MetaVisionKernel {
+     const fused = fuseDistance(sample.usCm, sample.lidarCm, this.approachCmS, this.lastLevel);
+     const level = fused.level;
+ 
++    /* ---------------- ToF de suelo · huecos y bultos ---------------- */
++    const floorCm = useWorld ? live.worldFloorCm : FLOOR_EXPECTED_CM;
++    const floorRead = classifyFloor(floorCm);
++    // Antirrebote: el estado cambia tras 2 lecturas seguidas iguales (~120 ms).
++    if (floorRead.state === this.floorCandidate) this.floorCandidateCount += 1;
++    else {
++      this.floorCandidate = floorRead.state;
++      this.floorCandidateCount = 1;
++    }
++    let floorEntered = false;
++    if (this.floorCandidateCount >= 2 && this.floorCandidate !== this.floorState) {
++      this.floorState = this.floorCandidate;
++      if (this.floorState === 'plano') this.floorClearedAt = now;
++      else {
++        // Un tramo plano de menos de 0.6 s entre dos lecturas del MISMO tipo es
++        // el mismo hueco o bulto (bordes irregulares): no se vuelve a avisar.
++        const sameHazard = this.floorState === this.lastFloorHazard && now - this.floorClearedAt < 600;
++        floorEntered = !sameHazard;
++        this.lastFloorHazard = this.floorState;
++      }
++    }
++    const floorHazard = this.floorState !== 'plano';
++    if (floorEntered) {
++      const down = this.floorState === 'desnivel';
++      const height = Math.abs(floorRead.deltaCm);
++      const ahead = Math.round(floorCm * Math.SQRT1_2);
++      logs.push({
++        level: 'suelo',
++        text: `[SUELO] ${down ? 'Hueco' : 'Bulto'} ${down ? '−' : '+'}${height} cm a ${ahead} cm (ToF 45°)`,
++      });
++      const side = live.floorSide;
++      const where = Math.abs(side) > 0.5 ? (side > 0 ? ', derecha' : ', izquierda') : '';
++      say('desnivel', `${down ? 'Desnivel' : 'Obstáculo bajo'}${where}`);
++      if (!audio) audio = { kind: 'floor', down, pan: side };
++    }
++
+     /* ---------------- Edge AI · clasificación semántica ---------------- */
+     let event: VisionEvent | null = null;
+     while (pendingVision.length > 0) event = pendingVision.shift() ?? null;
+@@ -250,7 +295,9 @@ export class MetaVisionKernel {
+       ? 'vision'
+       : level === 'critico'
+         ? 'critico'
+-        : level === 'preventivo'
++        : floorHazard && !still
++          ? 'suelo'
++          : level === 'preventivo'
+           ? 'preventivo'
+           : 'idle';
+ 
+@@ -364,6 +411,9 @@ export class MetaVisionKernel {
+       buzzerOn,
+       samples: this.samples,
+       samplePeriodMs: SAMPLE_PERIOD_MS,
++      floorCm: Math.round(floorCm),
++      floorState: this.floorState,
++      floorDeltaCm: this.floorState === 'plano' ? 0 : floorRead.deltaCm,
+     };
+ 
+     return { telemetry, logs, audio, speech };
+diff --git a/src/engine/live.ts b/src/engine/live.ts
+index 0641d91..b14a945 100644
+--- a/src/engine/live.ts
++++ b/src/engine/live.ts
+@@ -9,7 +9,9 @@ import type { AlertLevel, SignalColor, VisionLabel } from './types';
+  */
+ 
+ export interface AudioRequest {
+-  kind: 'critical' | 'vision' | 'lowbattery';
++  kind: 'critical' | 'vision' | 'lowbattery' | 'floor';
++  /** Tono de suelo: `true` = hueco (tono que baja), `false` = bulto (tono que sube). */
++  down?: boolean;
+   label?: VisionLabel;
+   /** Panorámica estéreo -1 (izquierda) … 1 (derecha): de qué lado está el obstáculo. */
+   pan?: number;
+@@ -30,6 +32,9 @@ export const live = {
+   worldUpdatedAt: 0,
+   /** Lado del obstáculo más cercano según el rayo que lo detectó (-1 izq … 1 der). */
+   obstacleSide: 0,
++  /** ToF de suelo: rayo más anómalo de los tres y su lado (-1 izq … 1 der). */
++  worldFloorCm: 212,
++  floorSide: 0,
+ 
+   /* salida del kernel */
+   level: 'idle' as AlertLevel,
+diff --git a/src/engine/types.ts b/src/engine/types.ts
+index 2b889a5..d538477 100644
+--- a/src/engine/types.ts
++++ b/src/engine/types.ts
+@@ -11,9 +11,12 @@ export type VisionLabel = 'objeto' | 'persona' | 'puerta' | 'escaleras' | 'semaf
+ /** Estado de la luz del semáforo peatonal publicado por la escena 3D. */
+ export type SignalColor = 'rojo' | 'ambar' | 'verde';
+ 
+-export type ScenarioId = 'inicial' | 'A' | 'B' | 'C' | 'D';
++export type ScenarioId = 'inicial' | 'A' | 'B' | 'C' | 'D' | 'E';
+ 
+-export type LogLevel = 'sistema' | 'preventivo' | 'critico' | 'vision' | 'energia';
++/** Lectura del ToF de suelo: plano, hueco (bache, hoyo, bajada) o bulto (piedra, bordillo). */
++export type FloorState = 'plano' | 'desnivel' | 'bajo';
++
++export type LogLevel = 'sistema' | 'preventivo' | 'critico' | 'vision' | 'energia' | 'suelo';
+ 
+ export interface LogLine {
+   level: LogLevel;
+@@ -45,4 +48,9 @@ export interface Telemetry {
+   buzzerOn: boolean;
+   samples: number;
+   samplePeriodMs: number;
++  /** Distancia medida por el ToF de suelo (cm, a lo largo del rayo inclinado). */
++  floorCm: number;
++  floorState: FloorState;
++  /** Altura estimada del desnivel (cm): negativa = hueco, positiva = bulto. */
++  floorDeltaCm: number;
+ }
+diff --git a/src/engine/world.ts b/src/engine/world.ts
+index 1eecf18..a81fbd6 100644
+--- a/src/engine/world.ts
++++ b/src/engine/world.ts
+@@ -19,7 +19,11 @@ type ObjectKind =
+   | 'mostrador'
+   | 'estante'
+   | 'fuente'
+-  | 'muro';
++  | 'muro'
++  | 'bache'
++  | 'hoyo'
++  | 'roca'
++  | 'desnivel';
+ 
+ export interface WorldObject {
+   id: string;
+@@ -35,6 +39,28 @@ export interface WorldObject {
+   color?: string;
+   /** `false` para decorado que no bloquea el paso (franjas, bordillos, guías). */
+   solid?: boolean;
++  /**
++   * Altura del suelo dentro de la huella (cm): negativa para huecos (bache,
++   * hoyo, bajada de banqueta) y positiva para bultos (piedra, bordillo). Sólo
++   * la lee el ToF de suelo; los rayos horizontales no la ven.
++   */
++  floor?: number;
++}
++
++/** Huecos y piedras usan huella elíptica; bordillos y bajadas, rectangular. */
++const ELLIPTIC: ReadonlySet<ObjectKind> = new Set<ObjectKind>(['bache', 'hoyo', 'roca']);
++
++/** Altura del suelo en (x, z): 0 salvo dentro de un objeto con `floor`. */
++export function groundHeightAt(objects: WorldObject[], x: number, z: number): number {
++  let height = 0;
++  for (const obj of objects) {
++    if (obj.floor === undefined) continue;
++    const dx = (x - obj.position[0]) / (obj.size[0] / 2);
++    const dz = (z - obj.position[1]) / (obj.size[2] / 2);
++    const inside = ELLIPTIC.has(obj.kind) ? dx * dx + dz * dz <= 1 : Math.abs(dx) <= 1 && Math.abs(dz) <= 1;
++    if (inside && Math.abs(obj.floor) > Math.abs(height)) height = obj.floor;
++  }
++  return height;
+ }
+ 
+ /** Paleta y lumínica de cada escenario. */
+@@ -290,6 +316,7 @@ export const SCENARIOS: Record<ScenarioId, Scenario> = {
+         size: [316, 16, 34],
+         sensor: 'both',
+         solid: false,
++        floor: 16,
+         color: '#4a5764',
+       },
+       ...CROSSWALK,
+@@ -484,8 +511,20 @@ export const SCENARIOS: Record<ScenarioId, Scenario> = {
+         size: [26, 16, 1800],
+         sensor: 'both',
+         solid: false,
++        floor: 16,
+         color: '#8b8f93',
+       },
++      {
++        id: 'bache-c',
++        kind: 'bache',
++        label: 'Bache',
++        position: [-20, -470],
++        size: [80, 10, 64],
++        sensor: 'both',
++        solid: false,
++        floor: -10,
++        color: '#0b0d0f',
++      },
+       ...TACTILE,
+     ],
+   },
+@@ -508,4 +547,94 @@ export const SCENARIOS: Record<ScenarioId, Scenario> = {
+     },
+     objects: [],
+   },
++  E: {
++    id: 'E',
++    name: 'E · Calle',
++    hint: 'Calle con piedra, bache, alcantarilla abierta y bajada de banqueta: los detecta el ToF de suelo a 45°, no el LiDAR.',
++    player: [0, 0],
++    batteryPct: 90,
++    usCm: 400,
++    lidarCm: 250,
++    ambience: {
++      floor: '#15191d',
++      wall: '#2e3740',
++      glow: '#1b2127',
++      accent: '#ffe2b8',
++      ambient: 0.7,
++      bg: '#080a0d',
++    },
++    objects: [
++      {
++        id: 'roca-e',
++        kind: 'roca',
++        label: 'Piedra de 14 cm',
++        position: [-8, -300],
++        size: [30, 14, 26],
++        sensor: 'both',
++        floor: 14,
++        color: '#7a7468',
++      },
++      {
++        id: 'persona-e',
++        kind: 'persona',
++        label: 'Peatón',
++        position: [92, -420],
++        size: [42, 170, 30],
++        sensor: 'both',
++        vision: 'persona',
++        color: '#4f8ea8',
++      },
++      {
++        id: 'bache-e',
++        kind: 'bache',
++        label: 'Bache de 10 cm',
++        position: [24, -600],
++        size: [96, 10, 72],
++        sensor: 'both',
++        solid: false,
++        floor: -10,
++        color: '#0b0d0f',
++      },
++      {
++        id: 'hoyo-e',
++        kind: 'hoyo',
++        label: 'Alcantarilla abierta',
++        position: [-36, -900],
++        size: [64, 60, 64],
++        sensor: 'both',
++        floor: -60,
++        color: '#030405',
++      },
++      {
++        id: 'planta-e',
++        kind: 'planta',
++        label: 'Maceta',
++        position: [-126, -560],
++        size: [54, 120, 54],
++        sensor: 'both',
++        color: '#2f6b4f',
++      },
++      {
++        id: 'bajada-e',
++        kind: 'desnivel',
++        label: 'Bajada de banqueta',
++        position: [0, -1430],
++        size: [300, 16, 560],
++        sensor: 'both',
++        solid: false,
++        floor: -16,
++        color: '#101316',
++      },
++      {
++        id: 'auto-e',
++        kind: 'caja',
++        label: 'Auto estacionado',
++        position: [96, -1500],
++        size: [120, 140, 400],
++        sensor: 'both',
++        vision: 'objeto',
++        color: '#5a3b3b',
++      },
++    ],
++  },
+ };
+diff --git a/src/index.css b/src/index.css
+index fc0f985..abc2b70 100644
+--- a/src/index.css
++++ b/src/index.css
+@@ -642,6 +642,19 @@ kbd {
+   background: linear-gradient(90deg, #5b4a9a, var(--violet));
+ }
+ 
++.sensor-name.floor {
++  color: #ffd38a;
++}
++
++.bar-floor {
++  background: linear-gradient(90deg, #8a6a2c, #ffc861);
++}
++
++.bar-floor.floor-desnivel,
++.bar-floor.floor-bajo {
++  background: linear-gradient(90deg, #a8432f, #ff8a5c);
++}
++
+ .sensor-val {
+   font-family: var(--mono);
+   font-size: 10px;
+@@ -780,7 +793,7 @@ kbd {
+ 
+ .preset-grid {
+   display: grid;
+-  grid-template-columns: repeat(5, 1fr);
++  grid-template-columns: repeat(6, 1fr);
+   gap: 5px;
+ }
+ 
+@@ -1158,6 +1171,10 @@ kbd {
+   color: #ffb27a;
+ }
+ 
++.log-suelo .log-text {
++  color: #ffd38a;
++}
++
+ /* ------------------------------------------------------------------ */
+ /* 3D overlays                                                         */
+ /* ------------------------------------------------------------------ */
+diff --git a/src/store/useSimStore.ts b/src/store/useSimStore.ts
+index 23cc2e2..e2ed00b 100644
+--- a/src/store/useSimStore.ts
++++ b/src/store/useSimStore.ts
+@@ -64,6 +64,9 @@ const initialTelemetry: Telemetry = {
+   buzzerOn: false,
+   samples: 0,
+   samplePeriodMs: 60,
++  floorCm: 212,
++  floorState: 'plano',
++  floorDeltaCm: 0,
+ };
+ 
+ function stamp(): string {
+-- 
+2.43.0
+

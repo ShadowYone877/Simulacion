@@ -7,6 +7,7 @@ import { ControlPanel } from './components/ui/ControlPanel';
 import { HardwareHud, WorldHud } from './components/ui/Hud';
 import { TelemetryPanel } from './components/ui/TelemetryPanel';
 import { TopBar } from './components/ui/TopBar';
+import { UserViewOverlay } from './components/ui/UserViewOverlay';
 import { SAMPLE_PERIOD_MS } from './engine/fusion';
 import { MetaVisionKernel } from './engine/kernel';
 import { useSimStore } from './store/useSimStore';
@@ -27,24 +28,38 @@ export default function App() {
         manualUsCm: state.manualUsCm,
         manualLidarCm: state.manualLidarCm,
         batteryPct: state.batteryPct,
+        verbosity: state.verbosity,
+        noise: state.sensorNoise,
+        filter: state.medianFilter,
       });
 
       state.applyTelemetry(result.telemetry);
       if (result.logs.length > 0) state.pushLogs(result.logs);
 
       if (state.audioEnabled && result.audio) {
-        if (result.audio.kind === 'critical') audioEngine.criticalAlarm();
-        else if (result.audio.kind === 'vision' && result.audio.label) audioEngine.visionTone(result.audio.label);
+        const { pan = 0, closeness = 0.5 } = result.audio;
+        if (result.audio.kind === 'critical') audioEngine.criticalAlarm(pan, closeness);
+        else if (result.audio.kind === 'vision' && result.audio.label) audioEngine.visionTone(result.audio.label, pan);
+        else if (result.audio.kind === 'floor') audioEngine.floorTone(result.audio.down ?? true, pan);
+        else if (result.audio.kind === 'head') audioEngine.headTone();
         else if (result.audio.kind === 'lowbattery') audioEngine.lowBatteryTone();
       }
 
-      if (state.speechEnabled && result.speech) speechEngine.speak(result.speech);
+      if (state.speechEnabled && result.speech) speechEngine.speak(result.speech.text, result.speech.priority);
     }, SAMPLE_PERIOD_MS);
 
     return () => {
       window.clearInterval(timer);
       audioEngine.dispose();
       speechEngine.stop();
+    };
+  }, []);
+
+  /* Diagnóstico de la voz (qué voz se usa o por qué no suena) en la consola serial. */
+  useEffect(() => {
+    speechEngine.onStatus = (message) => useSimStore.getState().pushLog('sistema', message);
+    return () => {
+      speechEngine.onStatus = null;
     };
   }, []);
 
@@ -86,6 +101,7 @@ export default function App() {
           <ConsolePanel />
         </aside>
       </main>
+      <UserViewOverlay />
     </div>
   );
 }
