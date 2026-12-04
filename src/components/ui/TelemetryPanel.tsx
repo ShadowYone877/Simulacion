@@ -1,9 +1,9 @@
 import { autonomyLabel, CRITICAL_CM, PREVENTIVE_CM } from '../../engine/fusion';
 import { useSimStore } from '../../store/useSimStore';
 
-function Stat({ label, value, note, tone }: { label: string; value: string; note: string; tone?: string }) {
+function Stat({ label, value, note, tone, title }: { label: string; value: string; note: string; tone?: string; title?: string }) {
   return (
-    <div className="stat">
+    <div className="stat" title={title}>
       <span className="stat-label">{label}</span>
       <span className={`stat-value ${tone ?? ''}`}>{value}</span>
       <span className="stat-note">{note}</span>
@@ -59,7 +59,13 @@ export function TelemetryPanel() {
       </div>
 
       <div className="stat-grid">
-        <Stat label="Latencia" value={`${t.latencyMs.toFixed(3)} ms`} note="captura → alerta (medida)" tone={t.latencyMs < 1 ? 'ok' : 'warn'} />
+        <Stat
+          label="Latencia"
+          value={`${t.latencyMs} ms`}
+          note={`estimada · filtro ${Math.round(t.latency.filterMs)} ms`}
+          tone={t.latencyMs < 250 ? 'ok' : 'warn'}
+          title={`Captura → alerta en el hardware\nmuestreo ${t.latency.samplingMs.toFixed(0)} ms + adquisición ${t.latency.acquisitionMs.toFixed(1)} ms + filtro de mediana ${t.latency.filterMs.toFixed(0)} ms + proceso ${t.latency.processingMs.toFixed(3)} ms + actuador ${t.latency.actuatorMs.toFixed(0)} ms`}
+        />
         <Stat label="Fuente" value={t.source} note="fusión de sensores" />
         <Stat label="Muestreo" value={`${t.samplePeriodMs} ms`} note="Núcleo 0 · 16.7 Hz" />
         <Stat label="Cola IPC" value={`${t.queueDepth} / 8`} note="FIFO sin bloqueo" />
@@ -73,14 +79,27 @@ export function TelemetryPanel() {
           <span className="sensor-bar">
             <i style={{ width: `${Math.min(100, (t.usCm / 400) * 100)}%` }} className="bar-us" />
           </span>
-          <span className="sensor-val">{t.usCm} cm</span>
+          <span className="sensor-val" title="filtrado · crudo">
+            {t.usCm} cm<em className="sensor-raw">{t.usRawCm}</em>
+          </span>
         </div>
         <div className="sensor-row">
           <span className="sensor-name lidar">LiDAR · corto alcance</span>
           <span className="sensor-bar">
             <i style={{ width: `${Math.min(100, (t.lidarCm / 250) * 100)}%` }} className="bar-lidar" />
           </span>
-          <span className="sensor-val">{t.lidarCm} cm</span>
+          <span className="sensor-val" title="filtrado · crudo">
+            {t.lidarCm} cm<em className="sensor-raw">{t.lidarRawCm}</em>
+          </span>
+        </div>
+        <div className="sensor-row" title="ToF inclinado 45° hacia abajo: ~212 cm en suelo plano">
+          <span className="sensor-name floor">ToF suelo · 45°</span>
+          <span className="sensor-bar">
+            <i style={{ width: `${Math.min(100, (t.floorCm / 320) * 100)}%` }} className={`bar-floor floor-${t.floorState}`} />
+          </span>
+          <span className="sensor-val">
+            {t.floorState === 'plano' ? 'plano' : `${t.floorDeltaCm > 0 ? '+' : '−'}${Math.abs(t.floorDeltaCm)} cm`}
+          </span>
         </div>
       </div>
 

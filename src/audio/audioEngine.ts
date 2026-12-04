@@ -92,6 +92,21 @@ class AudioEngine {
     this.tone(VISION_TONE_HZ[label], 140, 'sine', 0.18, pan);
   }
 
+  /**
+   * Aviso de suelo sin palabras: dos notas que BAJAN para un hueco (bache,
+   * hoyo, bajada) y que SUBEN para un bulto (piedra, bordillo).
+   */
+  floorTone(down: boolean, pan = 0): void {
+    const [a, b] = down ? [700, 460] : [460, 700];
+    this.tone(a, 90, 'sine', 0.2, pan);
+    window.setTimeout(() => this.tone(b, 120, 'sine', 0.2, pan), 105);
+  }
+
+  /** Obstáculo a la altura de la cabeza: tres pips agudos que suben. */
+  headTone(): void {
+    [1100, 1320, 1560].forEach((f, i) => window.setTimeout(() => this.tone(f, 60, 'sine', 0.16), i * 85));
+  }
+
   lowBatteryTone(): void {
     this.tone(520, 150, 'triangle', 0.18);
     window.setTimeout(() => this.tone(390, 220, 'triangle', 0.18), 170);
@@ -139,6 +154,20 @@ class SpeechEngine {
   private lastAt = 0;
   private voice: SpeechSynthesisVoice | null = null;
   private voicesReady = false;
+  /** Voces que fallaron o nunca arrancaron: no se vuelven a elegir. */
+  private readonly badVoices = new Set<string>();
+  /** Enunciado pendiente de confirmar que arrancó (para detectar voces mudas). */
+  private startCheck: number | null = null;
+  private retried = false;
+  private readonly reported = new Set<string>();
+  /** Mensajes de diagnóstico para la consola serial del simulador. */
+  onStatus: ((message: string) => void) | null = null;
+
+  private report(message: string): void {
+    if (this.reported.has(message)) return;
+    this.reported.add(message);
+    this.onStatus?.(message);
+  }
   private listenerAdded = false;
   /** Marca de tiempo del enunciado en curso (0 si no hay ninguno propio). */
   private startedAt = 0;
@@ -171,16 +200,54 @@ class SpeechEngine {
     synth.resume();
   }
 
+  /**
+   * Elige la voz en español más fiable: primero las LOCALES (en Linux las da
+   * speech-dispatcher/espeak-ng; las de red de Google no funcionan en Brave ni
+   * sin internet), y dentro de ellas México → EE. UU./Latinoamérica → cualquiera.
+   */
   private pickVoice(): void {
     const synth = this.synth();
     if (!synth) return;
     const voices = synth.getVoices();
-    if (voices.length === 0) return;
-    // Se elige por REGIÓN, no por nombre: "Google español", Mónica, Helena y
-    // Jorge son voces de España. Orden: México → EE. UU./Latinoamérica → cualquier español.
-    const byRegion = (re: RegExp) => voices.find((v) => re.test(v.lang));
-    this.voice = byRegion(/^es[-_]MX/i) ?? byRegion(/^es[-_](US|419)/i) ?? byRegion(/^es/i) ?? null;
+    if (voices.length === 0) {
+      // Chrome entrega la lista de forma asíncrona: se reintenta en voiceschanged.
+      window.setTimeout(() => {
+        if (this.enabled && synth.getVoices().length === 0) {
+          this.report(
+            '[VOZ] El navegador no ofrece ninguna voz. En Linux instala speech-dispatcher y espeak-ng y reinicia el navegador; en Brave baja los escudos de este sitio.',
+          );
+        }
+      }, 2500);
+      return;
+    }
+    const usable = voices.filter((v) => /^es/i.test(v.lang) && !this.badVoices.has(v.voiceURI));
+    const rank = (v: SpeechSynthesisVoice): number =>
+      (v.localService ? 0 : 10) + (/^es[-_]MX/i.test(v.lang) ? 0 : /^es[-_](US|419)/i.test(v.lang) ? 1 : 2);
+    usable.sort((a, b) => rank(a) - rank(b));
+    this.voice = usable[0] ?? null;
     this.voicesReady = true;
+    if (this.voice) {
+      this.report(`[VOZ] Usando "${this.voice.name}" (${this.voice.lang}, ${this.voice.localService ? 'local' : 'en red'})`);
+    } else {
+      this.report(`[VOZ] Hay ${voices.length} voces pero ninguna en español: se usa la voz por defecto del sistema.`);
+    }
+  }
+
+  /** La voz actual falló: se descarta y se reintenta el aviso UNA vez con la siguiente. */
+  private failVoice(text: string, priority: number, reason: string): void {
+    const bad = this.voice;
+    if (bad) {
+      this.badVoices.add(bad.voiceURI);
+      this.report(`[VOZ] "${bad.name}" no funcionó (${reason}); probando otra voz`);
+    } else {
+      this.report(`[VOZ] La síntesis falló (${reason}). Revisa el volumen del sistema y que speech-dispatcher esté instalado.`);
+    }
+    this.voicesReady = false;
+    this.pickVoice();
+    if (!this.retried && (this.voice || bad)) {
+      this.retried = true;
+      this.say(text, priority);
+    }
   }
 
   /** Desatasca la cola: sin esto, un enunciado perdido la deja muda para siempre. */
@@ -276,7 +343,12 @@ class SpeechEngine {
     utterance.rate = 1.05;
     utterance.pitch = 1;
     utterance.volume = 0.9;
-    utterance.onstart = () => audioEngine.duck(true);
+    utterance.onstart = () => {
+      if (this.startCheck !== null) window.clearTimeout(this.startCheck);
+      this.startCheck = null;
+      this.retried = false;
+      audioEngine.duck(true);
+    };
     utterance.onend = () => {
       this.startedAt = 0;
       this.stuckSince = 0;
@@ -284,11 +356,15 @@ class SpeechEngine {
       audioEngine.duck(false);
       this.flush();
     };
-    utterance.onerror = () => {
+    utterance.onerror = (event) => {
+      if (this.startCheck !== null) window.clearTimeout(this.startCheck);
+      this.startCheck = null;
       this.startedAt = 0;
       this.stuckSince = 0;
       this.currentPriority = 0;
       audioEngine.duck(false);
+      // 'interrupted'/'canceled' los provoca un aviso más urgente: no es fallo de la voz.
+      if (event.error !== 'interrupted' && event.error !== 'canceled') this.failVoice(text, priority, event.error);
     };
 
     this.lastText = text;
@@ -297,6 +373,15 @@ class SpeechEngine {
     this.startedAt = this.lastAt;
     this.stuckSince = 0;
     synth.speak(utterance);
+    // Una voz "muda" (de red bloqueada, módulo roto) no da error: nunca arranca.
+    if (this.startCheck !== null) window.clearTimeout(this.startCheck);
+    this.startCheck = window.setTimeout(() => {
+      this.startCheck = null;
+      if (this.startedAt === 0) return;
+      this.startedAt = 0;
+      synth.cancel();
+      this.failVoice(text, priority, 'no arrancó en 3 s');
+    }, 3000);
   }
 
   /** Libera la cola del navegador y descarta lo pendiente. */

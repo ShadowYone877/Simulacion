@@ -1,4 +1,4 @@
-import type { AlertLevel, SignalColor, VisionLabel } from './types';
+import type { AlertLevel, FloorState, SignalColor, VisionLabel } from './types';
 
 /* ------------------------------------------------------------------ */
 /* Parámetros del protocolo experimental (documentados en el manual)   */
@@ -18,9 +18,35 @@ export const US_MAX_CM = 400;
 export const LIDAR_MIN_CM = 20;
 export const LIDAR_MAX_CM = 250;
 
+/**
+ * ToF de suelo: va en el puente de los lentes (misma altura que el ultrasonido)
+ * apuntando 45° hacia abajo. En suelo plano su rayo toca el piso unos 150 cm
+ * por delante y mide ~212 cm. Si mide MÁS hay un hueco (bache, hoyo, bajada
+ * de banqueta); si mide MENOS hay un bulto (piedra, bordillo) que el LiDAR a
+ * 22 cm de altura no alcanza a ver.
+ */
+export const FLOOR_TILT_RAD = Math.PI / 4;
+export const FLOOR_MAX_CM = 320;
+/** Margen sobre el rayo (cm). 10 cm de rayo equivalen a ~7 cm de altura. */
+export const FLOOR_TOLERANCE_CM = 10;
+
 /** Altura de montaje de cada sensor sobre el suelo (cm). */
 export const US_MOUNT_CM = 150;
 export const LIDAR_MOUNT_CM = 22;
+
+/** Lectura esperada del ToF de suelo sobre piso plano (~212 cm). */
+export const FLOOR_EXPECTED_CM = US_MOUNT_CM / Math.sin(FLOOR_TILT_RAD);
+
+/** Clasifica la lectura del ToF de suelo y estima la altura del desnivel. */
+export function classifyFloor(rayCm: number): { state: FloorState; deltaCm: number } {
+  const deltaCm = Math.round((FLOOR_EXPECTED_CM - rayCm) * Math.sin(FLOOR_TILT_RAD));
+  if (rayCm > FLOOR_EXPECTED_CM + FLOOR_TOLERANCE_CM) return { state: 'desnivel', deltaCm };
+  if (rayCm < FLOOR_EXPECTED_CM - FLOOR_TOLERANCE_CM) return { state: 'bajo', deltaCm };
+  return { state: 'plano', deltaCm: 0 };
+}
+
+/** Distancia horizontal hasta donde el rayo de suelo toca el piso (cm). */
+export const FLOOR_AHEAD_CM = Math.round(FLOOR_EXPECTED_CM * Math.cos(FLOOR_TILT_RAD));
 
 /* Energía: celda LiPo 3.7 V / 1000 mAh, referencia máxima 4.20 V. */
 const CELL_CAPACITY_MAH = 1000;
@@ -37,8 +63,9 @@ const CURRENT_FULL_MA = 145;
 export const QUEUE_CAPACITY = 8;
 
 /** Periodos de parpadeo del actuador háptico (ms). */
-export const HAPTIC_PERIOD_MS: Record<'idle' | 'preventivo' | 'critico' | 'vision', number> = {
+export const HAPTIC_PERIOD_MS: Record<'idle' | 'preventivo' | 'critico' | 'vision' | 'suelo', number> = {
   idle: 0,
+  suelo: 200,
   preventivo: 320,
   critico: 90,
   vision: 120,
@@ -169,16 +196,17 @@ export const VISION_SPEECH: Record<VisionLabel, string> = {
 
 /** Aviso hablado de cada estado del semáforo. */
 export const SIGNAL_SPEECH: Record<SignalColor, string> = {
-  verde: 'Luz en verde, puedes avanzar',
-  ambar: 'Amarillo, precaución',
-  rojo: 'Luz en rojo, detente',
+  // Nunca "puedes avanzar": el lente no sabe si los autos se detuvieron.
+  verde: 'Verde, recién cambió',
+  ambar: 'Ámbar, espera',
+  rojo: 'Rojo, espera',
 };
 
 /** Cola de la traza `[SEMAFORO]` de cada estado. */
 export const SIGNAL_LOG: Record<SignalColor, string> = {
-  verde: 'puedes avanzar',
+  verde: 'verde observado desde su inicio',
   ambar: 'precaucion',
-  rojo: 'detente',
+  rojo: 'espera',
 };
 
 /**
@@ -195,7 +223,10 @@ export const SPEECH_PRIORITY = {
   bateria: 1,
   vision: 2,
   semaforo: 3,
-  peligro: 4,
+  desnivel: 4,
+  trafico: 4,
+  peligro: 5,
+  cabeza: 5,
 } as const;
 
 export type SpeechKind = keyof typeof SPEECH_PRIORITY;
@@ -205,7 +236,7 @@ export type Verbosity = 'silencioso' | 'normal' | 'detallado';
 
 /** ¿Se locuta este tipo de aviso con el nivel de detalle elegido? */
 export function speechAllowed(kind: SpeechKind, verbosity: Verbosity): boolean {
-  if (verbosity === 'silencioso') return kind === 'peligro' || kind === 'bateria';
+  if (verbosity === 'silencioso') return kind === 'peligro' || kind === 'cabeza' || kind === 'desnivel' || kind === 'trafico' || kind === 'bateria';
   return true;
 }
 

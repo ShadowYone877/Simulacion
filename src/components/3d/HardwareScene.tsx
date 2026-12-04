@@ -1,7 +1,7 @@
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { Grid, Html, Line, OrbitControls, RoundedBox } from '@react-three/drei';
 import { useEffect, useRef } from 'react';
-import type * as THREE from 'three';
+import * as THREE from 'three';
 import { live } from '../../engine/live';
 import { useSimStore } from '../../store/useSimStore';
 
@@ -34,6 +34,8 @@ function Glasses() {
   const triggerMat = useRef<THREE.MeshStandardMaterial>(null);
   const led = useRef<THREE.MeshStandardMaterial>(null);
   const ledGlow = useRef<THREE.Mesh>(null);
+  const tofWin = useRef<THREE.MeshStandardMaterial>(null);
+  const tofBeam = useRef<THREE.MeshBasicMaterial>(null);
 
   useFrame(({ clock }, dt) => {
     const t = clock.elapsedTime;
@@ -51,6 +53,13 @@ function Glasses() {
     if (ledGlow.current) {
       const s = on ? 1.8 + Math.sin(t * 12) * 0.15 : 0.9;
       ledGlow.current.scale.setScalar(ledGlow.current.scale.x + (s - ledGlow.current.scale.x) * k);
+    }
+    /* ToF de suelo: la ventana y el haz se encienden al detectar hueco o bulto */
+    const floorHit = live.activePins.floor;
+    if (tofWin.current) tofWin.current.emissiveIntensity += ((floorHit ? 4 : 0.6) - tofWin.current.emissiveIntensity) * k;
+    if (tofBeam.current) {
+      const target = floorHit ? 0.32 + Math.sin(t * 10) * 0.08 : 0.1;
+      tofBeam.current.opacity += (target - tofBeam.current.opacity) * k;
     }
   });
 
@@ -109,6 +118,22 @@ function Glasses() {
         </mesh>
       </group>
 
+      {/* VL53L1X · ToF de suelo entre los lentes, inclinado 45° hacia abajo */}
+      <group position={[0, -0.3, 0.5]} rotation={[Math.PI / 4, 0, 0]}>
+        <mesh>
+          <boxGeometry args={[2.6, 1.6, 0.25]} />
+          <meshStandardMaterial color="#1d1b33" roughness={0.5} metalness={0.4} />
+        </mesh>
+        <mesh position={[0, 0, 0.18]}>
+          <boxGeometry args={[0.9, 0.5, 0.12]} />
+          <meshStandardMaterial ref={tofWin} color="#3a2c10" emissive="#ffc861" emissiveIntensity={0.6} toneMapped={false} />
+        </mesh>
+        <mesh position={[0, 0, 4.2]} rotation={[-Math.PI / 2, 0, 0]}>
+          <coneGeometry args={[1.5, 8, 24, 1, true]} />
+          <meshBasicMaterial ref={tofBeam} color="#ffc861" transparent opacity={0.1} depthWrite={false} side={THREE.DoubleSide} />
+        </mesh>
+      </group>
+
       {/* LED háptico y buzzer integrados en la varilla derecha */}
       <mesh ref={ledGlow} position={[9.1, 1.3, -3.2]}>
         <sphereGeometry args={[0.9, 16, 16]} />
@@ -121,6 +146,45 @@ function Glasses() {
       <mesh position={[8.9, 1.4, -6.6]} rotation={[0, 0, Math.PI / 2]}>
         <cylinderGeometry args={[0.7, 0.7, 0.9, 20]} />
         <meshStandardMaterial color="#1c2733" roughness={0.6} metalness={0.5} />
+      </mesh>
+    </group>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Bastón blanco (complemento: los lentes no lo sustituyen)            */
+/* ------------------------------------------------------------------ */
+
+function WhiteCaneModel({ position }: { position: Triple }) {
+  const tip = useRef<THREE.MeshStandardMaterial>(null);
+  useFrame((_, dt) => {
+    // La contera se ilumina con la alerta de suelo: es lo que el bastón tocaría.
+    if (!tip.current) return;
+    const target = live.activePins.floor ? 2.4 : 0.15;
+    tip.current.emissiveIntensity += (target - tip.current.emissiveIntensity) * (1 - Math.pow(0.002, dt));
+  });
+  return (
+    // De pie y recargado hacia la maqueta: puño arriba, contera en el suelo.
+    <group position={position} rotation={[0, 0, 0.16]} scale={0.6}>
+      <mesh>
+        <cylinderGeometry args={[0.42, 0.42, 46, 14]} />
+        <meshStandardMaterial color="#f2f4f5" roughness={0.35} metalness={0.15} />
+      </mesh>
+      <mesh position={[0, 21, 0]}>
+        <cylinderGeometry args={[0.62, 0.62, 5.5, 14]} />
+        <meshStandardMaterial color="#15181b" roughness={0.8} />
+      </mesh>
+      <mesh position={[0, 24.2, 0]} rotation={[Math.PI / 2, 0, 0]}>
+        <torusGeometry args={[1.1, 0.16, 8, 20]} />
+        <meshStandardMaterial color="#15181b" roughness={0.8} />
+      </mesh>
+      <mesh position={[0, -17.5, 0]}>
+        <cylinderGeometry args={[0.47, 0.47, 7, 14]} />
+        <meshStandardMaterial color="#d23a3a" roughness={0.4} />
+      </mesh>
+      <mesh position={[0, -23.4, 0]}>
+        <sphereGeometry args={[0.85, 16, 12]} />
+        <meshStandardMaterial ref={tip} color="#2b2f33" emissive="#ffc861" emissiveIntensity={0.15} roughness={0.6} />
       </mesh>
     </group>
   );
@@ -273,7 +337,7 @@ function BuzzerActuator({ position }: { position: Triple }) {
 /* Placa ESP32 con pines activos                                       */
 /* ------------------------------------------------------------------ */
 
-type PinMode = 'us' | 'lidar' | 'battery' | 'led' | 'buzzer';
+type PinMode = 'us' | 'lidar' | 'battery' | 'led' | 'buzzer' | 'floor';
 
 const PADS: { x: number; mode: PinMode; color: string }[] = [
   { x: -7.2, mode: 'us', color: '#4be3d1' },
@@ -282,6 +346,8 @@ const PADS: { x: number; mode: PinMode; color: string }[] = [
   { x: -1.8, mode: 'battery', color: '#f5b34a' },
   { x: 0, mode: 'led', color: '#ff6b6b' },
   { x: 1.8, mode: 'buzzer', color: '#ffa94d' },
+  { x: 3.6, mode: 'floor', color: '#ffc861' },
+  { x: 5.4, mode: 'floor', color: '#ffc861' },
 ];
 
 function PinPad({ position, mode, color }: { position: Triple; mode: PinMode; color: string }) {
@@ -385,6 +451,8 @@ function Wiring() {
       <Line points={wire([20, 3.4, 6], [0.8, boardEdge[1], boardEdge[2]], 7)} color="#3a3140" lineWidth={1.4} transparent opacity={0.9} />
       <Line points={wire([20, 3.4, -6], [2.6, boardEdge[1], boardEdge[2]], 7)} color="#3a3140" lineWidth={1.4} transparent opacity={0.9} />
       <Line points={wire([0, 8.1, 6.6], [-6.2, boardEdge[1], boardEdge[2]], 9)} color="#284a4a" lineWidth={1.4} transparent opacity={0.9} />
+      {/* bus I²C del ToF de suelo (SDA 21 · SCL 22) */}
+      <Line points={wire([0, 3.3, 6.9], [4.5, boardEdge[1], boardEdge[2]], 11)} color="#4a4228" lineWidth={1.4} transparent opacity={0.9} />
     </group>
   );
 }
@@ -502,13 +570,16 @@ export function HardwareScene() {
       <BuzzerActuator position={[20, 0, -6]} />
       <Wiring />
       <DataFlow />
+      <WhiteCaneModel position={[29, 2, -14]} />
 
       {hotspots && (
         <group>
           <Hotspot position={[0, 9.4, 8.4]} title="HC-SR04 · Ultrasonido" sub="TRIG 14 · ECHO 15 · 5 V" accent="#4be3d1" />
           <Hotspot position={[0, 28, -10]} title="ESP32 DevKit" sub="Core 0 + Core 1 · cola + mutex" accent="#58d68d" />
           <Hotspot position={[-20, 9.6, 4]} title="Pot 1 · Batería LiPo" sub="GPIO 34 · aviso < 3.30 V" accent="#f5b34a" />
-          <Hotspot position={[-20, 9.6, -8]} title="Pot 2 · LiDAR" sub="GPIO 35 · 20–250 cm" accent="#a78bfa" />
+          <Hotspot position={[-20, 9.6, -8]} title="Pot 2 · LiDAR (tobillera)" sub="GPIO 35 · 20–250 cm · a 22 cm del suelo" accent="#a78bfa" />
+          <Hotspot position={[0, 0.4, 9.6]} title="VL53L1X · ToF de suelo" sub="I²C SDA 21 · SCL 22 · 45° abajo" accent="#ffc861" />
+          <Hotspot position={[27, 17, -14]} title="Bastón blanco" sub="complemento · los lentes no lo sustituyen" accent="#e8eef4" />
           <Hotspot position={[20, 6.2, 6]} title="LED · Actuador háptico" sub="GPIO 26 → GND" accent="#ff6b6b" />
           <Hotspot position={[20, 10.6, -6]} title="Buzzer · Audio / voz" sub="GPIO 13 · 950/1300/1750 Hz" accent="#ffa94d" />
         </group>

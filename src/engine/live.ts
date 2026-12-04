@@ -9,7 +9,9 @@ import type { AlertLevel, SignalColor, VisionLabel } from './types';
  */
 
 export interface AudioRequest {
-  kind: 'critical' | 'vision' | 'lowbattery';
+  kind: 'critical' | 'vision' | 'lowbattery' | 'floor' | 'head';
+  /** Tono de suelo: `true` = hueco (tono que baja), `false` = bulto (tono que sube). */
+  down?: boolean;
   label?: VisionLabel;
   /** Panorámica estéreo -1 (izquierda) … 1 (derecha): de qué lado está el obstáculo. */
   pan?: number;
@@ -30,11 +32,18 @@ export const live = {
   worldUpdatedAt: 0,
   /** Lado del obstáculo más cercano según el rayo que lo detectó (-1 izq … 1 der). */
   obstacleSide: 0,
+  /** El obstáculo más cercano sólo lo ve el haz inclinado hacia arriba: está a la altura de la cabeza. */
+  headObstacle: false,
+  /** Reloj propio de cada agente móvil (s): se detiene mientras cede el paso. */
+  agentTime: new Map<string, number>(),
+  /** ToF de suelo: rayo más anómalo de los tres y su lado (-1 izq … 1 der). */
+  worldFloorCm: 212,
+  floorSide: 0,
 
   /* salida del kernel */
   level: 'idle' as AlertLevel,
   distanceCm: 400,
-  activePins: { us: false, lidar: false, battery: false, led: false, buzzer: false },
+  activePins: { us: false, lidar: false, battery: false, led: false, buzzer: false, floor: false },
   hapticOn: false,
   buzzerOn: false,
 
@@ -44,6 +53,15 @@ export const live = {
    * en un escenario sin semáforo repetiría el último color visto.
    */
   signalColor: null as SignalColor | null,
+  /** Verde intermitente (el cruce está por cerrarse). */
+  signalFlashing: false,
+  /** Hay un semáforo delante (≤ 6 m, dentro del campo de visión) y a qué distancia. */
+  signalInView: false,
+  signalDistanceCm: 0,
+  /** Edge AI: un vehículo ocupa el paso de cebra. */
+  crosswalkBlocked: false,
+  /** El usuario ya está sobre el paso de cebra. */
+  onCrosswalk: false,
 
   /* jugador en el entorno 3D (cm) */
   player: { x: 0, z: 0, heading: 0 },

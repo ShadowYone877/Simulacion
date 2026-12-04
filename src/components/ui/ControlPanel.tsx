@@ -3,7 +3,7 @@ import { SCENARIOS } from '../../engine/world';
 import type { ScenarioId, VisionLabel } from '../../engine/types';
 import { useSimStore } from '../../store/useSimStore';
 
-const PRESETS: ScenarioId[] = ['inicial', 'A', 'B', 'C', 'D'];
+const PRESETS: ScenarioId[] = ['inicial', 'A', 'B', 'C', 'D', 'E'];
 
 const VERBOSITY: { id: Verbosity; label: string; hint: string }[] = [
   { id: 'silencioso', label: 'Silencioso', hint: 'Sólo vibración; la voz únicamente para peligro y batería' },
@@ -68,6 +68,10 @@ export function ControlPanel() {
   const setAutoVision = useSimStore((state) => state.setAutoVision);
   const setPaused = useSimStore((state) => state.setPaused);
   const verbosity = useSimStore((state) => state.verbosity);
+  const sensorNoise = useSimStore((state) => state.sensorNoise);
+  const medianFilter = useSimStore((state) => state.medianFilter);
+  const setSensorNoise = useSimStore((state) => state.setSensorNoise);
+  const setMedianFilter = useSimStore((state) => state.setMedianFilter);
   const setVerbosity = useSimStore((state) => state.setVerbosity);
 
   return (
@@ -89,7 +93,7 @@ export function ControlPanel() {
               title={preset.hint}
             >
               <strong>{id === 'inicial' ? 'Inicio' : id}</strong>
-              <span>{preset.name.replace(/^[A-D] · /, '')}</span>
+              <span>{preset.name.replace(/^[A-E] · /, '')}</span>
             </button>
           );
         })}
@@ -183,6 +187,14 @@ export function ControlPanel() {
           <Toggle label="Rayos 3D" checked={showRays} onChange={setShowRays} />
           <Toggle label="Auto-visión" checked={autoVision} onChange={setAutoVision} hint="detección al acercarse" />
           <Toggle label="Pausa" checked={paused} onChange={setPaused} hint="congela el kernel" />
+        </div>
+      </div>
+
+      <div className="group">
+        <span className="group-label">Sensores reales</span>
+        <div className="toggle-grid">
+          <Toggle label="Ruido real" checked={sensorNoise} onChange={setSensorNoise} hint="σ, ecos perdidos y falsos" />
+          <Toggle label="Filtro mediana" checked={medianFilter} onChange={setMedianFilter} hint="limpia picos · +60–120 ms" />
         </div>
       </div>
 

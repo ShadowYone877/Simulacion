@@ -19,7 +19,15 @@ type ObjectKind =
   | 'mostrador'
   | 'estante'
   | 'fuente'
-  | 'muro';
+  | 'muro'
+  | 'bache'
+  | 'hoyo'
+  | 'roca'
+  | 'desnivel'
+  | 'vehiculo'
+  | 'rama'
+  | 'toldo'
+  | 'letrero';
 
 export interface WorldObject {
   id: string;
@@ -35,6 +43,99 @@ export interface WorldObject {
   color?: string;
   /** `false` para decorado que no bloquea el paso (franjas, bordillos, guías). */
   solid?: boolean;
+  /**
+   * Altura del suelo dentro de la huella (cm): negativa para huecos (bache,
+   * hoyo, bajada de banqueta) y positiva para bultos (piedra, bordillo). Sólo
+   * la lee el ToF de suelo; los rayos horizontales no la ven.
+   */
+  floor?: number;
+  /**
+   * Altura del borde inferior (cm) para objetos colgantes: ramas, toldos,
+   * letreros. Los rayos horizontales a 150 cm y a 22 cm pasan por debajo y el
+   * bastón tampoco los toca: sólo los ve el haz del ultrasonido inclinado hacia arriba.
+   */
+  elevation?: number;
+  /** Trayectoria de un agente móvil (peatón o auto). `position` es el punto inicial. */
+  path?: AgentPath;
+}
+
+export interface AgentPath {
+  /** Puntos [x, z] en cm; el primero debería coincidir con `position`. */
+  points: [number, number][];
+  /** Velocidad (cm/s). */
+  speed: number;
+  /** `pingpong`: va y vuelve. `loop`: al llegar al final reaparece en el inicio. */
+  mode?: 'pingpong' | 'loop';
+  /** Pausa en cada extremo (s). */
+  pauseS?: number;
+}
+
+export interface AgentPose {
+  x: number;
+  z: number;
+  /** Rumbo de la marcha (rad, mismo convenio que el jugador: 0 = −Z). */
+  heading: number;
+  /** ¿Está caminando o detenido? */
+  moving: boolean;
+}
+
+/** Pose de un agente tras `t` segundos de su propio reloj (que se detiene si cede el paso). */
+export function agentPose(def: WorldObject, t: number): AgentPose {
+  const path = def.path;
+  if (!path || path.points.length < 2) return { x: def.position[0], z: def.position[1], heading: 0, moving: false };
+  const pts = path.points;
+  const lens = pts.slice(1).map((p, i) => Math.hypot(p[0] - pts[i][0], p[1] - pts[i][1]));
+  const total = lens.reduce((a, b) => a + b, 0);
+  const travel = total / path.speed;
+  const pause = path.pauseS ?? 0;
+  const mode = path.mode ?? 'pingpong';
+  const period = mode === 'pingpong' ? 2 * (travel + pause) : travel + pause;
+  const u = ((t % period) + period) % period;
+
+  let s: number;
+  let dir = 1;
+  let moving = true;
+  if (u < travel) s = u * path.speed;
+  else if (u < travel + pause) {
+    s = total;
+    moving = false;
+  } else if (mode === 'pingpong' && u < 2 * travel + pause) {
+    s = total - (u - travel - pause) * path.speed;
+    dir = -1;
+  } else {
+    s = 0;
+    moving = false;
+  }
+
+  let acc = 0;
+  for (let i = 0; i < lens.length; i += 1) {
+    if (s <= acc + lens[i] || i === lens.length - 1) {
+      const k = lens[i] > 0 ? Math.min(1, (s - acc) / lens[i]) : 0;
+      const [ax, az] = pts[i];
+      const [bx, bz] = pts[i + 1];
+      const dx = (bx - ax) * dir;
+      const dz = (bz - az) * dir;
+      return { x: ax + (bx - ax) * k, z: az + (bz - az) * k, heading: Math.atan2(-dx, -dz), moving };
+    }
+    acc += lens[i];
+  }
+  return { x: pts[0][0], z: pts[0][1], heading: 0, moving: false };
+}
+
+/** Huecos y piedras usan huella elíptica; bordillos y bajadas, rectangular. */
+const ELLIPTIC: ReadonlySet<ObjectKind> = new Set<ObjectKind>(['bache', 'hoyo', 'roca']);
+
+/** Altura del suelo en (x, z): 0 salvo dentro de un objeto con `floor`. */
+export function groundHeightAt(objects: WorldObject[], x: number, z: number): number {
+  let height = 0;
+  for (const obj of objects) {
+    if (obj.floor === undefined) continue;
+    const dx = (x - obj.position[0]) / (obj.size[0] / 2);
+    const dz = (z - obj.position[1]) / (obj.size[2] / 2);
+    const inside = ELLIPTIC.has(obj.kind) ? dx * dx + dz * dz <= 1 : Math.abs(dx) <= 1 && Math.abs(dz) <= 1;
+    if (inside && Math.abs(obj.floor) > Math.abs(height)) height = obj.floor;
+  }
+  return height;
 }
 
 /** Paleta y lumínica de cada escenario. */
@@ -100,6 +201,18 @@ export const BASE_OBJECTS: WorldObject[] = [
     sensor: 'both',
     vision: 'persona',
     color: '#4f8ea8',
+    // Camina por el pasillo hacia el usuario y regresa.
+    path: { points: [[-72, -900], [-30, -420], [-30, -160]], speed: 85, pauseS: 2 },
+  },
+  {
+    id: 'letrero-base',
+    kind: 'letrero',
+    label: 'Letrero colgante',
+    position: [20, -1000],
+    size: [120, 34, 6],
+    elevation: 160,
+    sensor: 'us',
+    color: '#2b6f8a',
   },
   {
     id: 'persona-base-2',
@@ -209,7 +322,7 @@ export const SCENARIOS: Record<ScenarioId, Scenario> = {
   A: {
     id: 'A',
     name: 'A · Semáforo',
-    hint: 'Cruce peatonal: semáforo a 70 cm — la voz anuncia la distancia, cada cambio de luz y las franjas del cruce.',
+    hint: 'Cruce peatonal: el lente distingue un verde recién encendido de uno ya avanzado, avisa del verde por terminar y, en ciclos alternos, de un auto detenido sobre la cebra.',
     player: [0, 0],
     batteryPct: 92,
     usCm: 70,
@@ -290,7 +403,19 @@ export const SCENARIOS: Record<ScenarioId, Scenario> = {
         size: [316, 16, 34],
         sensor: 'both',
         solid: false,
+        floor: 16,
         color: '#4a5764',
+      },
+      {
+        // Se pasa el alto en ciclos alternos y queda sobre la cebra con el
+        // peatón en verde (ver engine/signal.ts). `position` es donde se detiene.
+        id: 'auto-cebra',
+        kind: 'vehiculo',
+        label: 'Auto sobre el cruce',
+        position: [40, -560],
+        size: [400, 140, 170],
+        sensor: 'both',
+        color: '#8a2f2f',
       },
       ...CROSSWALK,
     ],
@@ -367,6 +492,17 @@ export const SCENARIOS: Record<ScenarioId, Scenario> = {
         sensor: 'both',
         vision: 'persona',
         color: '#4f8ea8',
+        path: { points: [[-44, -640], [10, -330], [10, -150]], speed: 75, pauseS: 2.5 },
+      },
+      {
+        id: 'toldo-b',
+        kind: 'toldo',
+        label: 'Toldo de tienda',
+        position: [-70, -560],
+        size: [180, 14, 90],
+        elevation: 166,
+        sensor: 'us',
+        color: '#b8613f',
       },
       {
         id: 'persona-b2',
@@ -377,6 +513,7 @@ export const SCENARIOS: Record<ScenarioId, Scenario> = {
         sensor: 'both',
         vision: 'persona',
         color: '#8a6fa8',
+        path: { points: [[72, -900], [-60, -900]], speed: 60, pauseS: 3 },
       },
       DOOR('tienda-b1', -146, -400, 'izq'),
       DOOR('tienda-b3', -146, -1080, 'izq'),
@@ -441,12 +578,13 @@ export const SCENARIOS: Record<ScenarioId, Scenario> = {
       {
         id: 'persona-c2',
         kind: 'persona',
-        label: 'Pasajero en espera',
+        label: 'Pasajero que llega',
         position: [-42, -760],
         size: [42, 170, 30],
         sensor: 'both',
         vision: 'persona',
         color: '#8a6fa8',
+        path: { points: [[-42, -760], [20, -480], [20, -330]], speed: 95, pauseS: 3 },
       },
       {
         id: 'banco-c',
@@ -484,7 +622,19 @@ export const SCENARIOS: Record<ScenarioId, Scenario> = {
         size: [26, 16, 1800],
         sensor: 'both',
         solid: false,
+        floor: 16,
         color: '#8b8f93',
+      },
+      {
+        id: 'bache-c',
+        kind: 'bache',
+        label: 'Bache',
+        position: [-20, -470],
+        size: [80, 10, 64],
+        sensor: 'both',
+        solid: false,
+        floor: -10,
+        color: '#0b0d0f',
       },
       ...TACTILE,
     ],
@@ -507,5 +657,117 @@ export const SCENARIOS: Record<ScenarioId, Scenario> = {
       bg: '#070b11',
     },
     objects: [],
+  },
+  E: {
+    id: 'E',
+    name: 'E · Calle',
+    hint: 'Calle: piedra, bache, alcantarilla y bajada de banqueta (ToF de suelo), una rama a la altura de la cabeza, un peatón que viene de frente y autos que pasan.',
+    player: [0, 0],
+    batteryPct: 90,
+    usCm: 400,
+    lidarCm: 250,
+    ambience: {
+      floor: '#15191d',
+      wall: '#2e3740',
+      glow: '#1b2127',
+      accent: '#ffe2b8',
+      ambient: 0.7,
+      bg: '#080a0d',
+    },
+    objects: [
+      {
+        id: 'roca-e',
+        kind: 'roca',
+        label: 'Piedra de 14 cm',
+        position: [-8, -300],
+        size: [30, 14, 26],
+        sensor: 'both',
+        floor: 14,
+        color: '#7a7468',
+      },
+      {
+        id: 'persona-e',
+        kind: 'persona',
+        label: 'Peatón de frente',
+        position: [40, -1050],
+        size: [42, 170, 30],
+        sensor: 'both',
+        vision: 'persona',
+        color: '#4f8ea8',
+        // Viene de frente por la banqueta: pone a prueba el tiempo de impacto por acercamiento.
+        path: { points: [[40, -1050], [40, -140]], speed: 115, pauseS: 2 },
+      },
+      {
+        id: 'rama-e',
+        kind: 'rama',
+        label: 'Rama baja',
+        position: [-50, -760],
+        size: [150, 40, 50],
+        elevation: 158,
+        sensor: 'us',
+        color: '#5a4630',
+      },
+      {
+        id: 'auto-calle-e',
+        kind: 'vehiculo',
+        label: 'Auto en circulación',
+        position: [520, -1470],
+        size: [400, 140, 170],
+        sensor: 'both',
+        color: '#2f5d7a',
+        path: { points: [[520, -1470], [-520, -1470]], speed: 420, mode: 'loop', pauseS: 5 },
+      },
+      {
+        id: 'bache-e',
+        kind: 'bache',
+        label: 'Bache de 10 cm',
+        position: [24, -600],
+        size: [96, 10, 72],
+        sensor: 'both',
+        solid: false,
+        floor: -10,
+        color: '#0b0d0f',
+      },
+      {
+        id: 'hoyo-e',
+        kind: 'hoyo',
+        label: 'Alcantarilla abierta',
+        position: [-36, -900],
+        size: [64, 60, 64],
+        sensor: 'both',
+        floor: -60,
+        color: '#030405',
+      },
+      {
+        id: 'planta-e',
+        kind: 'planta',
+        label: 'Maceta',
+        position: [-126, -560],
+        size: [54, 120, 54],
+        sensor: 'both',
+        color: '#2f6b4f',
+      },
+      {
+        id: 'bajada-e',
+        kind: 'desnivel',
+        label: 'Bajada de banqueta',
+        position: [0, -1430],
+        size: [300, 16, 560],
+        sensor: 'both',
+        solid: false,
+        floor: -16,
+        color: '#101316',
+      },
+      {
+        id: 'auto-e',
+        kind: 'caja',
+        label: 'Auto estacionado',
+        position: [96, -1500],
+        size: [120, 140, 400],
+        sensor: 'both',
+        vision: 'objeto',
+        color: '#5a3b3b',
+      },
+    ],
   },
 };

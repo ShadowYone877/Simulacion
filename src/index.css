@@ -642,11 +642,31 @@ kbd {
   background: linear-gradient(90deg, #5b4a9a, var(--violet));
 }
 
+.sensor-name.floor {
+  color: #ffd38a;
+}
+
+.bar-floor {
+  background: linear-gradient(90deg, #8a6a2c, #ffc861);
+}
+
+.bar-floor.floor-desnivel,
+.bar-floor.floor-bajo {
+  background: linear-gradient(90deg, #a8432f, #ff8a5c);
+}
+
 .sensor-val {
   font-family: var(--mono);
   font-size: 10px;
   text-align: right;
   color: var(--muted);
+}
+
+.sensor-raw {
+  display: block;
+  font-style: normal;
+  font-size: 8.5px;
+  opacity: 0.55;
 }
 
 .energy {
@@ -780,7 +800,7 @@ kbd {
 
 .preset-grid {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(6, 1fr);
   gap: 5px;
 }
 
@@ -1158,6 +1178,10 @@ kbd {
   color: #ffb27a;
 }
 
+.log-suelo .log-text {
+  color: #ffd38a;
+}
+
 /* ------------------------------------------------------------------ */
 /* 3D overlays                                                         */
 /* ------------------------------------------------------------------ */
@@ -1486,4 +1510,130 @@ kbd {
   .vp-label .vp-index {
     font-size: 10px;
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* Vista del usuario (baja visión / ceguera)                           */
+/* ------------------------------------------------------------------ */
+
+.userview-picker {
+  position: absolute;
+  top: 54px;
+  left: 16px;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 6px 5px 10px;
+  border-radius: 10px;
+  background: rgba(6, 11, 16, 0.78);
+  border: 1px solid #1c2b36;
+  backdrop-filter: blur(6px);
+}
+
+.userview-title {
+  font-size: 10px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.userview {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 18px;
+  padding-bottom: 28px;
+}
+
+/* Baja visión: desenfoque, poco contraste y visión en túnel. */
+.userview-baja {
+  backdrop-filter: blur(11px) brightness(0.55) contrast(0.7) saturate(0.6);
+  background: radial-gradient(ellipse 34% 30% at 50% 46%, rgba(0, 0, 0, 0) 0%, rgba(0, 0, 0, 0.55) 55%, rgba(0, 0, 0, 0.94) 100%);
+}
+
+/* Ceguera total: no queda nada que ver. */
+.userview-ciega {
+  background: #000;
+}
+
+.userview-motors {
+  display: flex;
+  align-items: center;
+  gap: 26px;
+  font-family: var(--mono);
+  font-size: 10px;
+  color: #6f8796;
+}
+
+.motor {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  transition: opacity 0.08s linear, transform 0.08s linear;
+}
+
+.motor i {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 2px solid #4be3d1;
+  box-shadow: 0 0 18px rgba(75, 227, 209, 0.55);
+}
+
+.motor.level-preventivo i {
+  border-color: #f5b34a;
+  box-shadow: 0 0 18px rgba(245, 179, 74, 0.6);
+}
+
+.motor.level-critico i {
+  border-color: #ff6b6b;
+  box-shadow: 0 0 22px rgba(255, 107, 107, 0.7);
+}
+
+.motor-label {
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.userview-foot {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  font-size: 12px;
+  color: #8ea3b0;
+}
+
+.userview-foot kbd {
+  font-family: var(--mono);
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid #2a3a46;
+  background: #0b141b;
+  color: #cfe0ea;
+}
+
+.userview-foot button {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid #2a3a46;
+  background: #0b141b;
+  color: #e6f1f7;
+  font: inherit;
+  cursor: pointer;
+}
+
+.userview-foot button:hover {
+  border-color: #4be3d1;
 }
