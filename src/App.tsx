@@ -10,6 +10,7 @@ import { TopBar } from './components/ui/TopBar';
 import { UserViewOverlay } from './components/ui/UserViewOverlay';
 import { SAMPLE_PERIOD_MS } from './engine/fusion';
 import { MetaVisionKernel } from './engine/kernel';
+import { DemoDirector } from './demo/DemoDirector';
 import { useSimStore } from './store/useSimStore';
 
 export default function App() {
@@ -102,6 +103,7 @@ export default function App() {
         </aside>
       </main>
       <UserViewOverlay />
+      <DemoDirector />
     </div>
   );
 }

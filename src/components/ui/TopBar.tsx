@@ -15,6 +15,21 @@ export function TopBar() {
   const setAudioEnabled = useSimStore((state) => state.setAudioEnabled);
   const setSpeechEnabled = useSimStore((state) => state.setSpeechEnabled);
   const telemetry = useSimStore((state) => state.telemetry);
+  const demoActive = useSimStore((state) => state.demoActive);
+  const setDemoActive = useSimStore((state) => state.setDemoActive);
+
+  /* El clic de inicio sirve de gesto para desbloquear audio y voz. */
+  const startDemo = async () => {
+    if (!audioEnabled) {
+      await audioEngine.enable();
+      setAudioEnabled(true);
+    }
+    if (!useSimStore.getState().speechEnabled) {
+      speechEngine.enable();
+      setSpeechEnabled(true);
+    }
+    setDemoActive(true);
+  };
 
   const toggleAudio = async () => {
     if (audioEnabled) {
@@ -60,6 +75,16 @@ export function TopBar() {
       </div>
 
       <div className="topbar-actions">
+        <button
+          type="button"
+          className={`audio-btn demo-btn ${demoActive ? 'is-on' : ''}`}
+          onClick={() => (demoActive ? setDemoActive(false) : void startDemo())}
+          title="Recorrido automático por todos los escenarios, con subtítulos"
+        >
+          <span className="audio-icon">{demoActive ? '■' : '▶'}</span>
+          {demoActive ? 'Detener' : 'Presentación'}
+        </button>
+
         <div className="segmented" role="group" aria-label="Vista 3D">
           {VIEWS.map((item) => (
             <button key={item.id} type="button" className={view === item.id ? 'is-active' : ''} onClick={() => setView(item.id)}>

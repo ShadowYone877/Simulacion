@@ -1637,3 +1637,123 @@ kbd {
 .userview-foot button:hover {
   border-color: #4be3d1;
 }
+
+/* ---------- Modo presentación ---------- */
+
+.demo-btn:not(.is-on) {
+  border-color: rgba(75, 227, 209, 0.3);
+  color: var(--ink);
+}
+
+.demo {
+  position: fixed;
+  left: 50%;
+  bottom: 22px;
+  transform: translateX(-50%);
+  z-index: 60;
+  width: min(860px, calc(100vw - 40px));
+  padding: 12px 16px 14px;
+  border: 1px solid var(--line-2);
+  border-radius: 12px;
+  background: rgba(7, 11, 16, 0.88);
+  backdrop-filter: blur(10px);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.55);
+}
+
+.demo-steps {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 12px;
+}
+
+.demo-step {
+  flex: 1;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--line);
+  overflow: hidden;
+}
+
+.demo-step i {
+  display: block;
+  height: 100%;
+  background: var(--cyan);
+  transition: width 0.1s linear;
+}
+
+.demo-body {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.demo-count {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--dim);
+  white-space: nowrap;
+}
+
+.demo-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.demo-text h2 {
+  margin: 0 0 4px;
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--cyan);
+}
+
+.demo-text p {
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.45;
+  color: var(--ink);
+  animation: demo-in 0.45s ease-out;
+}
+
+@keyframes demo-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+
+.demo-controls {
+  display: flex;
+  gap: 6px;
+}
+
+.demo-controls button {
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: #0a1219;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.demo-controls button:hover {
+  border-color: var(--line-2);
+  color: var(--ink);
+}
+
+.demo-controls .demo-exit:hover {
+  border-color: rgba(255, 107, 107, 0.5);
+  color: var(--red);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .demo-text p {
+    animation: none;
+  }
+}
+
+/* Durante la presentación, los motores y avisos del modo ceguera suben por encima de los subtítulos. */
+body:has(.demo) .userview {
+  padding-bottom: 150px;
+}

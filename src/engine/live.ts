@@ -65,6 +65,18 @@ export const live = {
 
   /* jugador en el entorno 3D (cm) */
   player: { x: 0, z: 0, heading: 0 },
+
+  /**
+   * Piloto automático del modo presentación: la escena 3D camina sola hacia
+   * cada punto de `queue` (cm, en planta) y lo descarta al llegar. `hold`
+   * congela la marcha (presentación en pausa).
+   */
+  autopilot: {
+    queue: [] as [number, number][],
+    hold: false,
+    /** Orientación a la que girar en el sitio cuando no hay puntos pendientes (rad). */
+    face: null as number | null,
+  },
 };
 
 /** Evento Edge AI: la etiqueta y, si el detector la midió, su distancia. */
