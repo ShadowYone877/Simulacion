@@ -11,6 +11,10 @@ import type { AlertLevel, SignalColor, VisionLabel } from './types';
 export interface AudioRequest {
   kind: 'critical' | 'vision' | 'lowbattery';
   label?: VisionLabel;
+  /** Panorámica estéreo -1 (izquierda) … 1 (derecha): de qué lado está el obstáculo. */
+  pan?: number;
+  /** 0 (lejos) … 1 (pegado): ajusta el volumen del tono. */
+  closeness?: number;
 }
 
 export const live = {
@@ -24,6 +28,8 @@ export const live = {
   worldUsCm: 400,
   worldLidarCm: 250,
   worldUpdatedAt: 0,
+  /** Lado del obstáculo más cercano según el rayo que lo detectó (-1 izq … 1 der). */
+  obstacleSide: 0,
 
   /* salida del kernel */
   level: 'idle' as AlertLevel,

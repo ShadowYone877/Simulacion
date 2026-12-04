@@ -1,9 +1,15 @@
-import { SAMPLE_PERIOD_MS, VISION_TONE_HZ } from '../../engine/fusion';
+import { SAMPLE_PERIOD_MS, VISION_TONE_HZ, type Verbosity } from '../../engine/fusion';
 import { SCENARIOS } from '../../engine/world';
 import type { ScenarioId, VisionLabel } from '../../engine/types';
 import { useSimStore } from '../../store/useSimStore';
 
 const PRESETS: ScenarioId[] = ['inicial', 'A', 'B', 'C', 'D'];
+
+const VERBOSITY: { id: Verbosity; label: string; hint: string }[] = [
+  { id: 'silencioso', label: 'Silencioso', hint: 'Sólo vibración; la voz únicamente para peligro y batería' },
+  { id: 'normal', label: 'Normal', hint: 'Avisos cortos de una o dos palabras' },
+  { id: 'detallado', label: 'Detallado', hint: 'Añade la distancia a cada objeto clasificado' },
+];
 
 const VISION_ACTIONS: { label: VisionLabel; text: string }[] = [
   { label: 'objeto', text: 'obstáculo general' },
@@ -61,6 +67,8 @@ export function ControlPanel() {
   const setShowRays = useSimStore((state) => state.setShowRays);
   const setAutoVision = useSimStore((state) => state.setAutoVision);
   const setPaused = useSimStore((state) => state.setPaused);
+  const verbosity = useSimStore((state) => state.verbosity);
+  const setVerbosity = useSimStore((state) => state.setVerbosity);
 
   return (
     <section className="card">
@@ -85,6 +93,23 @@ export function ControlPanel() {
             </button>
           );
         })}
+      </div>
+
+      <div className="mode-row">
+        <span className="group-label">Detalle de voz</span>
+        <div className="segmented small" role="group" aria-label="Detalle de voz">
+          {VERBOSITY.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              className={verbosity === item.id ? 'is-active' : ''}
+              title={item.hint}
+              onClick={() => setVerbosity(item.id)}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
       </div>
 
       <div className="mode-row">

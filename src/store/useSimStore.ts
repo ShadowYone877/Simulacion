@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { voltageFromPct } from '../engine/fusion';
+import { voltageFromPct, type Verbosity } from '../engine/fusion';
 import { live, queueVision } from '../engine/live';
 import type { LogEntry, LogLevel, ScenarioId, Telemetry, VisionLabel } from '../engine/types';
 import { SCENARIOS } from '../engine/world';
@@ -15,6 +15,7 @@ interface SimState {
   batteryPct: number;
   audioEnabled: boolean;
   speechEnabled: boolean;
+  verbosity: Verbosity;
   hotspots: boolean;
   showRays: boolean;
   autoVision: boolean;
@@ -31,6 +32,7 @@ interface SimState {
   setBattery: (pct: number) => void;
   setAudioEnabled: (on: boolean) => void;
   setSpeechEnabled: (on: boolean) => void;
+  setVerbosity: (verbosity: Verbosity) => void;
   setHotspots: (on: boolean) => void;
   setShowRays: (on: boolean) => void;
   setAutoVision: (on: boolean) => void;
@@ -79,6 +81,7 @@ export const useSimStore = create<SimState>()((set, get) => ({
   batteryPct: SCENARIOS.inicial.batteryPct,
   audioEnabled: false,
   speechEnabled: false,
+  verbosity: 'normal',
   hotspots: true,
   showRays: true,
   autoVision: true,
@@ -126,6 +129,7 @@ export const useSimStore = create<SimState>()((set, get) => ({
     if (!on) set({ speechEnabled: false });
   },
   setSpeechEnabled: (on) => set({ speechEnabled: on }),
+  setVerbosity: (verbosity) => set({ verbosity }),
   setHotspots: (on) => set({ hotspots: on }),
   setShowRays: (on) => set({ showRays: on }),
   setAutoVision: (on) => set({ autoVision: on }),

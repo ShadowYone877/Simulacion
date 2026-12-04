@@ -8,7 +8,9 @@ import {
   SAMPLE_PERIOD_MS,
   SIGNAL_LOG,
   SIGNAL_SPEECH,
+  SPEECH_PRIORITY,
   US_MAX_CM,
+  WALKING_MIN_CM_S,
   US_MIN_CM,
   VISION_SPEECH,
   VISION_TONE_HZ,
@@ -17,7 +19,11 @@ import {
   clamp,
   currentForState,
   fuseDistance,
+  speechAllowed,
+  spokenDistance,
   thresholdLabel,
+  type SpeechKind,
+  type Verbosity,
   voltageFromPct,
 } from './fusion';
 import { live, pendingVision, type AudioRequest, type VisionEvent } from './live';
@@ -29,14 +35,24 @@ interface KernelInput {
   manualUsCm: number;
   manualLidarCm: number;
   batteryPct: number;
+  verbosity: Verbosity;
+}
+
+/** Aviso hablado con su prioridad (ver SPEECH_PRIORITY). */
+export interface SpeechRequest {
+  text: string;
+  priority: number;
 }
 
 interface KernelResult {
   telemetry: Telemetry;
   logs: LogLine[];
   audio: AudioRequest | null;
-  speech: string | null;
+  speech: SpeechRequest | null;
 }
+
+/** Tras este tiempo sin avanzar, el usuario se considera detenido. */
+const STILL_AFTER_MS = 1200;
 
 /** Cola FIFO acotada, análoga a xQueueCreate(QUEUE_CAPACITY, ...). */
 class IpcQueue<T> {
@@ -112,11 +128,22 @@ export class MetaVisionKernel {
   private hapticMode: 'idle' | 'preventivo' | 'critico' | 'vision' = 'idle';
   private phaseStart = 0;
 
+  /* Movimiento del usuario (sólo en el escenario 3D). */
+  private lastPos: { x: number; z: number; at: number } | null = null;
+  private approachCmS = 0;
+  private movingAt = 0;
+
   run(input: KernelInput, now: number = performance.now()): KernelResult {
     const t0 = performance.now();
     const logs: LogLine[] = [];
     let audio: AudioRequest | null = null;
-    let speech: string | null = null;
+    let speech: SpeechRequest | null = null;
+    /** Se queda el aviso de mayor prioridad del tick, filtrado por el nivel de detalle. */
+    const say = (kind: SpeechKind, text: string): void => {
+      const priority = SPEECH_PRIORITY[kind];
+      if (!speechAllowed(kind, input.verbosity)) return;
+      if (!speech || priority > speech.priority) speech = { text, priority };
+    };
 
     if (!this.started) {
       this.started = true;
@@ -148,7 +175,30 @@ export class MetaVisionKernel {
     /* ---------------- Cola IPC + Mutex + Núcleo 1 ---------------- */
     const sample = this.queue.drain() ?? packet;
 
-    const fused = fuseDistance(sample.usCm, sample.lidarCm);
+    /* Velocidad de avance hacia el frente: alimenta el tiempo hasta el impacto. */
+    if (useWorld) {
+      const p = live.player;
+      if (this.lastPos) {
+        const dt = (now - this.lastPos.at) / 1000;
+        if (dt > 0) {
+          const fx = -Math.sin(p.heading);
+          const fz = -Math.cos(p.heading);
+          const v = ((p.x - this.lastPos.x) * fx + (p.z - this.lastPos.z) * fz) / dt;
+          // Un salto (cambio de escenario) no es velocidad real.
+          const vSafe = Math.abs(v) > 600 ? 0 : Math.max(0, v);
+          this.approachCmS += (vSafe - this.approachCmS) * 0.45;
+        }
+      }
+      this.lastPos = { x: p.x, z: p.z, at: now };
+      if (this.approachCmS > WALKING_MIN_CM_S) this.movingAt = now;
+    } else {
+      this.lastPos = null;
+      this.approachCmS = 0;
+    }
+    /* Detenido frente a algo: tras el primer aviso no se repite el sonido. */
+    const still = useWorld && now - this.movingAt > STILL_AFTER_MS;
+
+    const fused = fuseDistance(sample.usCm, sample.lidarCm, this.approachCmS, this.lastLevel);
     const level = fused.level;
 
     /* ---------------- Edge AI · clasificación semántica ---------------- */
@@ -168,7 +218,7 @@ export class MetaVisionKernel {
           text: `Edge AI detecto: ${label}${label === 'objeto' ? ' (obstaculo general)' : ''}`,
         });
         if (announceOnly) {
-          speech = visionSpeech(label, event.distanceCm);
+          say('semaforo', visionSpeech(label, event.distanceCm));
           if (label === 'semaforo') {
             this.signalUntil = now + 12000;
             this.lastSignalColor = live.signalColor;
@@ -176,8 +226,10 @@ export class MetaVisionKernel {
         } else {
           this.vision = label;
           this.visionUntil = now + 1400;
-          audio = { kind: 'vision', label };
-          speech = VISION_SPEECH[label];
+          audio = { kind: 'vision', label, pan: live.obstacleSide };
+          const detail =
+            input.verbosity === 'detallado' && event.distanceCm !== undefined ? `, ${spokenDistance(event.distanceCm)}` : '';
+          say('vision', `${VISION_SPEECH[label]}${detail}`);
         }
       }
     }
@@ -187,7 +239,7 @@ export class MetaVisionKernel {
     if (signal && now < this.signalUntil && signal !== this.lastSignalColor) {
       this.lastSignalColor = signal;
       logs.push({ level: 'vision', text: `[SEMAFORO] Luz ${signal} · ${SIGNAL_LOG[signal]}` });
-      speech = speech ?? SIGNAL_SPEECH[signal];
+      say('semaforo', SIGNAL_SPEECH[signal]);
     }
 
     const visionActive = this.vision !== null && now < this.visionUntil;
@@ -209,7 +261,7 @@ export class MetaVisionKernel {
 
     const period = HAPTIC_PERIOD_MS[mode];
     const hapticOn = mode !== 'idle' && period > 0 && Math.floor((now - this.phaseStart) / period) % 2 === 0;
-    const buzzerOn = level === 'critico' || visionActive;
+    const buzzerOn = (level === 'critico' && !(still && this.lastLevel === 'critico')) || visionActive;
 
     /* ---------------- Gestión de energía ---------------- */
     const voltage = voltageFromPct(sample.batteryPct);
@@ -229,7 +281,7 @@ export class MetaVisionKernel {
       this.lastEnergyLogAt = now;
       if (!this.lowBattery) {
         audio = audio ?? { kind: 'lowbattery' };
-        speech = speech ?? `Batería baja, queda ${pct} por ciento de carga`;
+        say('bateria', `Batería baja, ${pct} por ciento`);
       }
     }
     this.lowBattery = low;
@@ -248,12 +300,29 @@ export class MetaVisionKernel {
               : `[PREVENTIVO SOLO HAPTICA] ${distance} cm (${fused.source})`,
         });
         this.lastAlertLogAt = now;
-        if (changed && level === 'critico') speech = speech ?? `Peligro, obstáculo a ${distance} centímetros`;
       }
     }
 
-    if (level === 'critico' && now - this.lastCriticalToneAt > 420) {
-      audio = audio ?? { kind: 'critical' };
+    /* Voz de peligro: una palabra, sólo al ENTRAR en la banda crítica. La
+       histéresis evita repetirla al oscilar en el borde, y el cambio de
+       sensor (Ultrasonido ↔ LiDAR) ya no cuenta como aviso nuevo. */
+    const enteredCritical = level === 'critico' && this.lastLevel !== 'critico';
+    if (enteredCritical) {
+      const side = live.obstacleSide;
+      say('peligro', useWorld && Math.abs(side) > 0.5 ? `Alto, ${side > 0 ? 'derecha' : 'izquierda'}` : 'Alto');
+    }
+
+    /* Tono crítico tipo sensor de estacionamiento: se repite más rápido al
+       acercarse. Si el usuario está detenido sólo suena al entrar en la banda. */
+    const toneEveryMs = clamp(fused.distanceCm * 7, 160, 520);
+    if (level === 'critico' && (enteredCritical || (!still && now - this.lastCriticalToneAt > toneEveryMs))) {
+      if (!audio || audio.kind !== 'vision') {
+        audio = {
+          kind: 'critical',
+          pan: useWorld ? live.obstacleSide : 0,
+          closeness: 1 - clamp(fused.distanceCm / 150, 0, 1),
+        };
+      }
       this.lastCriticalToneAt = now;
     }
 
@@ -281,7 +350,7 @@ export class MetaVisionKernel {
       source: level === 'idle' ? '—' : fused.source,
       usCm: Math.round(fused.usCm),
       lidarCm: Math.round(fused.lidarCm),
-      threshold: thresholdLabel(level),
+      threshold: thresholdLabel(level, fused.ttcS),
       voltage,
       batteryPct: sample.batteryPct,
       currentMa,

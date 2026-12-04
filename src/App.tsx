@@ -27,18 +27,20 @@ export default function App() {
         manualUsCm: state.manualUsCm,
         manualLidarCm: state.manualLidarCm,
         batteryPct: state.batteryPct,
+        verbosity: state.verbosity,
       });
 
       state.applyTelemetry(result.telemetry);
       if (result.logs.length > 0) state.pushLogs(result.logs);
 
       if (state.audioEnabled && result.audio) {
-        if (result.audio.kind === 'critical') audioEngine.criticalAlarm();
-        else if (result.audio.kind === 'vision' && result.audio.label) audioEngine.visionTone(result.audio.label);
+        const { pan = 0, closeness = 0.5 } = result.audio;
+        if (result.audio.kind === 'critical') audioEngine.criticalAlarm(pan, closeness);
+        else if (result.audio.kind === 'vision' && result.audio.label) audioEngine.visionTone(result.audio.label, pan);
         else if (result.audio.kind === 'lowbattery') audioEngine.lowBatteryTone();
       }
 
-      if (state.speechEnabled && result.speech) speechEngine.speak(result.speech);
+      if (state.speechEnabled && result.speech) speechEngine.speak(result.speech.text, result.speech.priority);
     }, SAMPLE_PERIOD_MS);
 
     return () => {

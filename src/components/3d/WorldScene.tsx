@@ -9,13 +9,14 @@ import { BASE_OBJECTS, FRONT_WALL, HALL, SCENARIOS, type Ambience, type WorldObj
 import { useSimStore } from '../../store/useSimStore';
 
 interface SensorTag {
+  id?: string;
   sensor: 'us' | 'lidar' | 'both';
   vision?: VisionLabel;
   label?: string;
 }
 
 function tagFor(def: WorldObject): { mv: SensorTag } {
-  return { mv: { sensor: def.sensor, vision: def.vision, label: def.label } };
+  return { mv: { id: def.id, sensor: def.sensor, vision: def.vision, label: def.label } };
 }
 
 /** Duración del ciclo completo del semáforo (s). */
@@ -454,6 +455,8 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
   const follow = useRef(new THREE.Vector3(0, 205, 230));
   const pinchRef = useRef(0);
   const visionCooldown = useRef<Map<string, number>>(new Map());
+  /** Último anuncio de cada objeto concreto (por id) y a qué distancia se hizo. */
+  const announced = useRef<Map<string, { at: number; distance: number }>>(new Map());
 
   const objects = useMemo(
     () => [...(SCENARIOS[scenario].useBase ? BASE_OBJECTS : []), ...SCENARIOS[scenario].objects, FRONT_WALL],
@@ -491,6 +494,7 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
     live.player.z = z;
     live.player.heading = 0;
     visionCooldown.current.clear();
+    announced.current.clear();
   }, [scenario]);
 
   /* Teclado. */
@@ -617,12 +621,15 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
 
     const originUs = new THREE.Vector3(player.position.x, US_MOUNT_CM, player.position.z);
     const originLidar = new THREE.Vector3(player.position.x, LIDAR_MOUNT_CM, player.position.z);
-    const usAngles = [-0.11, 0, 0.11];
-    const lidarAngles = [-0.12, 0, 0.12];
+    // El rayo central va primero: en un empate el obstáculo cuenta como "al frente".
+    // Ángulo negativo = derecha del usuario.
+    const usAngles = [0, -0.11, 0.11];
+    const lidarAngles = [0, -0.12, 0.12];
 
     const usDirs: THREE.Vector3[] = [];
     const usDists: number[] = [];
     let usMin = 400;
+    let usSide = 0;
 
     for (const angle of usAngles) {
       const dir = new THREE.Vector3(-Math.sin(h + angle), 0, -Math.cos(h + angle));
@@ -638,12 +645,16 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
         break;
       }
       usDists.push(distance);
-      if (distance < usMin) usMin = distance;
+      if (distance < usMin) {
+        usMin = distance;
+        usSide = clamp(-angle / 0.11, -1, 1);
+      }
     }
 
     const lidarDirs: THREE.Vector3[] = [];
     const lidarDists: number[] = [];
     let lidarMin = 250;
+    let lidarSide = 0;
 
     for (const angle of lidarAngles) {
       const dir = new THREE.Vector3(-Math.sin(h + angle), 0, -Math.cos(h + angle));
@@ -659,11 +670,15 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
         break;
       }
       lidarDists.push(distance);
-      if (distance < lidarMin) lidarMin = distance;
+      if (distance < lidarMin) {
+        lidarMin = distance;
+        lidarSide = clamp(-angle / 0.12, -1, 1);
+      }
     }
 
     live.worldUsCm = usMin;
     live.worldLidarCm = lidarMin;
+    live.obstacleSide = usMin <= lidarMin ? usSide : lidarSide;
     live.worldUpdatedAt = performance.now();
 
     /* ---- Edge AI automático: objetos etiquetados a menos de 3.5 m ---- */
@@ -674,10 +689,14 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
       for (const hit of raycaster.intersectObject(hall, true)) {
         const tag = tagOf(hit.object);
         if (!tag?.vision) continue;
-        const key = tag.label ?? tag.vision;
-        const last = visionCooldown.current.get(key) ?? 0;
-        if (now - last > 5200) {
-          visionCooldown.current.set(key, now);
+        // Cada objeto se anuncia una vez; sólo se repite si te acercas más de
+        // 1.5 m desde el último aviso o si pasaron 25 s.
+        const key = tag.id ?? tag.label ?? tag.vision;
+        const prev = announced.current.get(key);
+        const fresh =
+          !prev || now - prev.at > 25000 || (hit.distance < prev.distance - 150 && now - prev.at > 4000);
+        if (fresh) {
+          announced.current.set(key, { at: now, distance: hit.distance });
           queueVision(tag.vision, hit.distance);
         }
         break;

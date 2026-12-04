@@ -80,15 +80,49 @@ export function autonomyLabel(hours: number): string {
   return `${h} h ${String(m).padStart(2, '0')} min`;
 }
 
-function levelFromDistance(distanceCm: number): AlertLevel {
-  if (distanceCm < CRITICAL_CM) return 'critico';
-  if (distanceCm <= PREVENTIVE_CM) return 'preventivo';
+/** Tiempo hasta el impacto (s) por debajo del cual la alerta es crítica. */
+export const CRITICAL_TTC_S = 1.0;
+/** Tiempo hasta el impacto (s) por debajo del cual la alerta es preventiva. */
+export const PREVENTIVE_TTC_S = 2.5;
+/** Velocidad mínima (cm/s) para considerar que el usuario camina. */
+export const WALKING_MIN_CM_S = 15;
+/**
+ * Histéresis: para SALIR de una banda hace falta un 20 % más de margen que
+ * para entrar. Evita que el nivel oscile en el borde (39 ↔ 41 cm) y que la
+ * voz repita el aviso en cada tick.
+ */
+const HYSTERESIS = 1.2;
+/**
+ * El TTC sólo adelanta la alerta dentro de estas distancias: así correr hacia
+ * una pared a 4 m no dispara la alarma, y la lectura de "sin eco" (alcance
+ * máximo del sensor) nunca cuenta como obstáculo.
+ */
+const TTC_CRITICAL_MAX_CM = 150;
+const TTC_PREVENTIVE_MAX_CM = 240;
+
+/** Tiempo hasta el impacto (s); `Infinity` si el usuario no avanza. */
+export function timeToContact(distanceCm: number, approachCmS: number): number {
+  return approachCmS > WALKING_MIN_CM_S ? distanceCm / approachCmS : Infinity;
+}
+
+/**
+ * Nivel de alerta por distancia Y por tiempo hasta el impacto. A paso normal
+ * (~120 cm/s) 40 cm son sólo 0.3 s: el TTC adelanta la alerta según la
+ * velocidad, y la distancia fija sigue cubriendo al usuario detenido.
+ */
+export function levelFromDistance(distanceCm: number, approachCmS = 0, prev: AlertLevel = 'idle'): AlertLevel {
+  const ttc = timeToContact(distanceCm, approachCmS);
+  const hc = prev === 'critico' ? HYSTERESIS : 1;
+  const hp = prev !== 'idle' ? HYSTERESIS : 1;
+  if (distanceCm < CRITICAL_CM * hc || (ttc < CRITICAL_TTC_S * hc && distanceCm < TTC_CRITICAL_MAX_CM)) return 'critico';
+  if (distanceCm <= PREVENTIVE_CM * hp || (ttc < PREVENTIVE_TTC_S * hp && distanceCm < TTC_PREVENTIVE_MAX_CM)) return 'preventivo';
   return 'idle';
 }
 
-export function thresholdLabel(level: AlertLevel): string {
-  if (level === 'critico') return '< 40 cm · crítico';
-  if (level === 'preventivo') return '40–100 cm · preventivo';
+export function thresholdLabel(level: AlertLevel, ttcS = Infinity): string {
+  const ttc = Number.isFinite(ttcS) && ttcS < 10 ? ` · impacto en ${ttcS.toFixed(1)} s` : '';
+  if (level === 'critico') return `crítico${ttc}`;
+  if (level === 'preventivo') return `preventivo${ttc}`;
   return '> 100 cm · libre';
 }
 
@@ -103,6 +137,7 @@ interface FusionResult {
   lidarCm: number;
   distanceCm: number;
   source: 'Ultrasonido' | 'LiDAR';
+  ttcS: number;
   level: AlertLevel;
 }
 
@@ -110,23 +145,26 @@ interface FusionResult {
  * Fusión sensorial: prioriza el obstáculo más cercano entre el ultrasonido
  * frontal (alcance largo) y el LiDAR de corto alcance. En caso de empate se
  * conserva el ultrasonido, que es la fuente declarada del firmware.
+ * `approachCmS` es la velocidad de avance hacia el frente y `prev` el nivel
+ * anterior (histéresis).
  */
-export function fuseDistance(usCm: number, lidarCm: number): FusionResult {
+export function fuseDistance(usCm: number, lidarCm: number, approachCmS = 0, prev: AlertLevel = 'idle'): FusionResult {
   const us = clamp(usCm, US_MIN_CM, US_MAX_CM);
   const lidar = clamp(lidarCm, LIDAR_MIN_CM, LIDAR_MAX_CM);
   const source = us <= lidar ? 'Ultrasonido' : 'LiDAR';
   const distanceCm = Math.min(us, lidar);
-  return { usCm: us, lidarCm: lidar, distanceCm, source, level: levelFromDistance(distanceCm) };
+  const ttcS = timeToContact(distanceCm, approachCmS);
+  return { usCm: us, lidarCm: lidar, distanceCm, source, ttcS, level: levelFromDistance(distanceCm, approachCmS, prev) };
 }
 
 /** Mensaje de voz opcional (Web Speech API) para cada etiqueta. */
 export const VISION_SPEECH: Record<VisionLabel, string> = {
-  objeto: 'Obstáculo al frente',
-  persona: 'Persona al frente',
-  puerta: 'Puerta al frente',
-  escaleras: 'Precaución, escaleras al frente',
-  semaforo: 'Semáforo al frente',
-  cruce: 'Cruce peatonal al frente, precaución',
+  objeto: 'Obstáculo',
+  persona: 'Persona',
+  puerta: 'Puerta',
+  escaleras: 'Escaleras',
+  semaforo: 'Semáforo',
+  cruce: 'Cruce peatonal',
 };
 
 /** Aviso hablado de cada estado del semáforo. */
@@ -148,3 +186,32 @@ export const SIGNAL_LOG: Record<SignalColor, string> = {
  * háptico/sonoro, reservado a la clasificación de obstáculos del manual.
  */
 export const ANNOUNCE_ONLY: ReadonlySet<VisionLabel> = new Set<VisionLabel>(['semaforo', 'cruce']);
+
+/**
+ * Prioridad de la locución: un aviso de mayor prioridad interrumpe al que se
+ * está diciendo; uno de menor prioridad nunca desplaza a otro más importante.
+ */
+export const SPEECH_PRIORITY = {
+  bateria: 1,
+  vision: 2,
+  semaforo: 3,
+  peligro: 4,
+} as const;
+
+export type SpeechKind = keyof typeof SPEECH_PRIORITY;
+
+/** Nivel de detalle de la voz elegido por el usuario. */
+export type Verbosity = 'silencioso' | 'normal' | 'detallado';
+
+/** ¿Se locuta este tipo de aviso con el nivel de detalle elegido? */
+export function speechAllowed(kind: SpeechKind, verbosity: Verbosity): boolean {
+  if (verbosity === 'silencioso') return kind === 'peligro' || kind === 'bateria';
+  return true;
+}
+
+/** Distancia hablada corta: "80 centímetros", "2 metros". */
+export function spokenDistance(cm: number): string {
+  if (cm < 100) return `${Math.max(10, Math.round(cm / 10) * 10)} centímetros`;
+  const m = Math.round(cm / 100);
+  return `${m} ${m === 1 ? 'metro' : 'metros'}`;
+}

@@ -8,6 +8,8 @@ import type { VisionLabel } from '../engine/types';
 class AudioEngine {
   private ctx: AudioContext | null = null;
   private master: GainNode | null = null;
+  /** Atenúa los tonos mientras habla la voz (ducking). */
+  private duckGain: GainNode | null = null;
   enabled = false;
 
   async enable(): Promise<void> {
@@ -17,7 +19,10 @@ class AudioEngine {
       this.ctx = new Ctor();
       this.master = this.ctx.createGain();
       this.master.gain.value = 0.55;
-      this.master.connect(this.ctx.destination);
+      this.duckGain = this.ctx.createGain();
+      this.duckGain.gain.value = 1;
+      this.master.connect(this.duckGain);
+      this.duckGain.connect(this.ctx.destination);
     }
     await this.ctx.resume();
     this.enabled = true;
@@ -28,8 +33,18 @@ class AudioEngine {
     await this.ctx?.suspend();
   }
 
-  /** Tono con envolvente ADSR corta (sin clics). */
-  tone(freq: number, durationMs = 170, type: OscillatorType = 'sine', peak = 0.3): void {
+  /** Baja los tonos al 30 % mientras la voz habla, para que se entienda sin subir el volumen. */
+  duck(on: boolean): void {
+    if (!this.ctx || !this.duckGain) return;
+    this.duckGain.gain.setTargetAtTime(on ? 0.3 : 1, this.ctx.currentTime, 0.08);
+  }
+
+  /**
+   * Tono con envolvente ADSR corta (sin clics). `pan` coloca el sonido a la
+   * izquierda (-1) o a la derecha (1): el usuario sabe hacia dónde está el
+   * obstáculo sin escuchar ninguna palabra.
+   */
+  tone(freq: number, durationMs = 170, type: OscillatorType = 'sine', peak = 0.3, pan = 0): void {
     if (!this.enabled || !this.ctx || !this.master) return;
     const ctx = this.ctx;
     const now = ctx.currentTime;
@@ -46,23 +61,35 @@ class AudioEngine {
     gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
 
     osc.connect(gain);
-    gain.connect(this.master);
+    let panner: StereoPannerNode | null = null;
+    if (pan !== 0 && typeof ctx.createStereoPanner === 'function') {
+      panner = ctx.createStereoPanner();
+      panner.pan.value = Math.max(-1, Math.min(1, pan));
+      gain.connect(panner);
+      panner.connect(this.master);
+    } else {
+      gain.connect(this.master);
+    }
     osc.start(now);
     osc.stop(now + dur + 0.02);
     osc.onended = () => {
       osc.disconnect();
       gain.disconnect();
+      panner?.disconnect();
     };
   }
 
-  /** Sirena crítica de dos tonos (40 cm – banda de peligro). */
-  criticalAlarm(): void {
-    this.tone(2100, 95, 'square', 0.22);
-    window.setTimeout(() => this.tone(1450, 95, 'square', 0.22), 110);
+  /**
+   * Pulso crítico tipo sensor de estacionamiento: senoidal corto y suave (no
+   * una sirena cuadrada). El kernel decide la cadencia según la distancia; aquí
+   * sólo sube un poco el volumen al acercarse.
+   */
+  criticalAlarm(pan = 0, closeness = 0.5): void {
+    this.tone(880, 80, 'sine', 0.12 + closeness * 0.12, pan);
   }
 
-  visionTone(label: VisionLabel): void {
-    this.tone(VISION_TONE_HZ[label], 190, 'sine', 0.3);
+  visionTone(label: VisionLabel, pan = 0): void {
+    this.tone(VISION_TONE_HZ[label], 140, 'sine', 0.18, pan);
   }
 
   lowBatteryTone(): void {
@@ -75,6 +102,7 @@ class AudioEngine {
     void this.ctx?.close();
     this.ctx = null;
     this.master = null;
+    this.duckGain = null;
   }
 }
 
@@ -88,6 +116,8 @@ const budgetMs = (text: string): number => 4000 + text.length * 160;
 const MIN_GAP_MS = 1400;
 /** Antigüedad máxima de un aviso en espera: si llega tarde ya no sirve. */
 const STALE_MS = 2500;
+/** Desde esta prioridad (peligro) el aviso interrumpe al que se está diciendo. */
+const PREEMPT_PRIORITY = 4;
 
 /**
  * Locución opcional en español (Web Speech API).
@@ -116,6 +146,10 @@ class SpeechEngine {
   private stuckSince = 0;
   private queuedText: string | null = null;
   private queuedAt = 0;
+  private queuedPriority = 0;
+  /** Prioridad del enunciado en curso. */
+  private currentPriority = 0;
+  private preemptTimer: number | null = null;
   private watchdog: number | null = null;
 
   private synth(): SpeechSynthesis | null {
@@ -142,10 +176,10 @@ class SpeechEngine {
     if (!synth) return;
     const voices = synth.getVoices();
     if (voices.length === 0) return;
-    this.voice =
-      voices.find((v) => /^es/i.test(v.lang) && /google|m[oó]nica|paulina|sabina|helena|jorge/i.test(v.name)) ??
-      voices.find((v) => /^es/i.test(v.lang)) ??
-      null;
+    // Se elige por REGIÓN, no por nombre: "Google español", Mónica, Helena y
+    // Jorge son voces de España. Orden: México → EE. UU./Latinoamérica → cualquier español.
+    const byRegion = (re: RegExp) => voices.find((v) => re.test(v.lang));
+    this.voice = byRegion(/^es[-_]MX/i) ?? byRegion(/^es[-_](US|419)/i) ?? byRegion(/^es/i) ?? null;
     this.voicesReady = true;
   }
 
@@ -179,27 +213,59 @@ class SpeechEngine {
     }
     if (now - this.lastAt < MIN_GAP_MS) return;
     const text = this.queuedText;
+    const priority = this.queuedPriority;
     this.queuedText = null;
-    this.say(text);
+    this.queuedPriority = 0;
+    this.say(text, priority);
   }
 
-  speak(text: string): void {
+  /**
+   * `priority` sigue a SPEECH_PRIORITY: un aviso de peligro (4) interrumpe lo
+   * que se esté diciendo; los demás esperan su turno, y en la ranura de espera
+   * un aviso menos importante nunca sustituye a uno más importante.
+   */
+  speak(text: string, priority = 1): void {
     if (!this.enabled || !text) return;
     const synth = this.synth();
     if (!synth) return;
 
     const now = performance.now();
-    if (text === this.lastText && now - this.lastAt < 6000) return;
-    if (synth.speaking || synth.pending || now - this.lastAt < MIN_GAP_MS) {
-      // Una sola ranura: el aviso reciente sustituye al anterior.
-      this.queuedText = text;
-      this.queuedAt = now;
+    const repeatMs = priority >= PREEMPT_PRIORITY ? 2500 : 6000;
+    if (text === this.lastText && now - this.lastAt < repeatMs) return;
+
+    const busy = this.startedAt > 0 || synth.speaking || synth.pending;
+    if (priority >= PREEMPT_PRIORITY && busy && priority > this.currentPriority) {
+      this.preempt(text, priority);
       return;
     }
-    this.say(text);
+    if (busy || now - this.lastAt < MIN_GAP_MS) {
+      if (!this.queuedText || priority >= this.queuedPriority) {
+        this.queuedText = text;
+        this.queuedAt = now;
+        this.queuedPriority = priority;
+      }
+      return;
+    }
+    this.say(text, priority);
   }
 
-  private say(text: string): void {
+  /**
+   * Corta el enunciado en curso y dice el aviso urgente. Chrome descarta un
+   * speak() inmediatamente posterior a cancel(): por eso la breve espera.
+   */
+  private preempt(text: string, priority: number): void {
+    this.queuedText = null;
+    this.queuedPriority = 0;
+    this.startedAt = 0;
+    this.synth()?.cancel();
+    if (this.preemptTimer !== null) window.clearTimeout(this.preemptTimer);
+    this.preemptTimer = window.setTimeout(() => {
+      this.preemptTimer = null;
+      this.say(text, priority);
+    }, 60);
+  }
+
+  private say(text: string, priority = 1): void {
     const synth = this.synth();
     if (!synth) return;
     if (!this.voicesReady) this.pickVoice();
@@ -210,17 +276,23 @@ class SpeechEngine {
     utterance.rate = 1.05;
     utterance.pitch = 1;
     utterance.volume = 0.9;
+    utterance.onstart = () => audioEngine.duck(true);
     utterance.onend = () => {
       this.startedAt = 0;
       this.stuckSince = 0;
+      this.currentPriority = 0;
+      audioEngine.duck(false);
       this.flush();
     };
     utterance.onerror = () => {
       this.startedAt = 0;
       this.stuckSince = 0;
+      this.currentPriority = 0;
+      audioEngine.duck(false);
     };
 
     this.lastText = text;
+    this.currentPriority = priority;
     this.lastAt = performance.now();
     this.startedAt = this.lastAt;
     this.stuckSince = 0;
@@ -232,6 +304,9 @@ class SpeechEngine {
     this.startedAt = 0;
     this.stuckSince = 0;
     this.queuedText = null;
+    this.queuedPriority = 0;
+    this.currentPriority = 0;
+    audioEngine.duck(false);
     this.synth()?.cancel();
   }
 
