@@ -23,8 +23,35 @@ function tagFor(def: WorldObject): { mv: SensorTag } {
 /** Fuera de escena el auto se aparca detrás del muro, lejos de los rayos. */
 const CAR_PARKED_OFFSET = 2400;
 
+/** Alcance de la cámara Edge AI para reconocer un semáforo (cm). */
+const SIGNAL_RANGE_CM = 1000;
+
+/**
+ * Abanico del haz alto (cabeza): 4 elevaciones × 3 direcciones. Un solo rayo
+ * a 12° pasaba POR DEBAJO de una rama cuando el usuario ya estaba cerca, y
+ * no veía nada que colgara a un lado del eje. Con elevaciones de 12° a 43° el
+ * haz cubre desde ~20 cm hasta ~2 m por delante, a la altura de la cabeza.
+ */
+const HEAD_ELEVATIONS = [0.21, 0.32, 0.45, 0.75];
+const HEAD_YAWS = [0, -0.16, 0.16];
+const HEAD_RAY_COUNT = HEAD_ELEVATIONS.length * HEAD_YAWS.length;
+/** Altura de la cintura (cm): lo que llega hasta aquí está apoyado en el suelo. */
+const WAIST_CM = 100;
+/** Altura máxima que vigila el haz alto (cm): cabeza + margen. */
+const HEAD_TOP_CM = 200;
+
 /** Última posición válida del jugador: la cara de la pared de cierre + margen. */
 const FRONT_STOP_Z = FRONT_WALL.position[1] + FRONT_WALL.size[2] / 2 + 14;
+
+/** Sube por la jerarquía hasta el grupo del objeto etiquetado (el obstáculo entero). */
+function findTagged(object: THREE.Object3D | null): THREE.Object3D | null {
+  let current = object;
+  while (current) {
+    if (current.userData?.mv?.id) return current;
+    current = current.parent;
+  }
+  return null;
+}
 
 function tagOf(object: THREE.Object3D): SensorTag | null {
   let current: THREE.Object3D | null = object;
@@ -48,7 +75,7 @@ function TrafficHead({ y, depth }: { y: number; depth: number }) {
 
   useFrame(({ clock }) => {
     // Mismo reloj que la telemetría (WorldContent publica el estado al kernel).
-    const t = clock.elapsedTime;
+    const t = clock.elapsedTime - live.signalEpoch;
     const { color, flashing } = signalAt(t);
     const greenLit = color === 'verde' && (!flashing || signalLampOn(t));
     if (red.current) red.current.emissiveIntensity = color === 'rojo' ? 3.4 : 0.04;
@@ -85,7 +112,7 @@ function InvaderCar({ def }: { def: WorldObject }) {
   const ref = useRef<THREE.Group>(null);
   useFrame(({ clock }) => {
     if (!ref.current) return;
-    const x = invaderCarX(clock.elapsedTime, def.position[0]);
+    const x = invaderCarX(clock.elapsedTime - live.signalEpoch, def.position[0]);
     ref.current.position.x = x === null ? CAR_PARKED_OFFSET : x - def.position[0];
   });
   return (
@@ -801,8 +828,12 @@ function WorldContent({ scenario, resetKey, showRays }: { scenario: ScenarioId; 
   const usLines = useRef<THREE.LineSegments>(null);
   const lidarLines = useRef<THREE.LineSegments>(null);
   const floorLines = useRef<THREE.LineSegments>(null);
+  const headLines = useRef<THREE.LineSegments>(null);
+  const headBox = useRef<THREE.Mesh>(null);
+  const headBoxMat = useRef<THREE.MeshBasicMaterial>(null);
+  const headDot = useRef<THREE.Mesh>(null);
 
-  const { camera, gl } = useThree();
+  const { camera, gl, clock } = useThree();
   const raycaster = useMemo(() => new THREE.Raycaster(), []);
   const coneGeometry = useMemo(() => {
     const geo = new THREE.ConeGeometry(1, 1, 40, 1, true);
@@ -810,9 +841,10 @@ function WorldContent({ scenario, resetKey, showRays }: { scenario: ScenarioId; 
     geo.rotateX(Math.PI / 2);
     return geo;
   }, []);
-  const usGeometry = useMemo(() => makeLineGeometry(4), []);
+  const usGeometry = useMemo(() => makeLineGeometry(3), []);
   const lidarGeometry = useMemo(() => makeLineGeometry(3), []);
   const floorGeometry = useMemo(() => makeLineGeometry(3), []);
+  const headGeometry = useMemo(() => makeLineGeometry(HEAD_RAY_COUNT), []);
   const ambience: Ambience = SCENARIOS[scenario].ambience;
   const wallWash = useMemo(() => makeWallWash(ambience.accent), [ambience]);
 
@@ -857,6 +889,7 @@ function WorldContent({ scenario, resetKey, showRays }: { scenario: ScenarioId; 
       usGeometry.dispose();
       lidarGeometry.dispose();
       floorGeometry.dispose();
+      headGeometry.dispose();
       wallWash.dispose();
       // Sin escena no hay semáforo publicado: ningún color que anunciar.
       live.signalColor = null;
@@ -864,14 +897,16 @@ function WorldContent({ scenario, resetKey, showRays }: { scenario: ScenarioId; 
       live.crosswalkBlocked = false;
       live.onCrosswalk = false;
     },
-    [coneGeometry, usGeometry, lidarGeometry, floorGeometry, wallWash],
+    [coneGeometry, usGeometry, lidarGeometry, floorGeometry, headGeometry, wallWash],
   );
 
   /* Posición inicial al cambiar de escenario. */
   useEffect(() => {
     const [x, z] = SCENARIOS[scenario].player;
-    // El color del escenario anterior no vale para éste.
+    // El color del escenario anterior no vale para éste, y el ciclo del
+    // semáforo vuelve a empezar en rojo.
     live.signalColor = null;
+    live.signalEpoch = clock.elapsedTime;
     heading.current = 0;
     if (playerRef.current) {
       playerRef.current.position.set(x, 0, z);
@@ -883,7 +918,7 @@ function WorldContent({ scenario, resetKey, showRays }: { scenario: ScenarioId; 
     visionCooldown.current.clear();
     announced.current.clear();
     live.agentTime.clear();
-  }, [scenario, resetKey]);
+  }, [scenario, resetKey, clock]);
 
   /* Teclado. */
   useEffect(() => {
@@ -946,12 +981,14 @@ function WorldContent({ scenario, resetKey, showRays }: { scenario: ScenarioId; 
     /* ---- movimiento del usuario ---- */
     const pressed = keys.current;
     let forwardInput = (pressed.has('w') || pressed.has('arrowup') ? 1 : 0) - (pressed.has('s') || pressed.has('arrowdown') ? 1 : 0);
-    const strafeInput = (pressed.has('d') ? 1 : 0) - (pressed.has('a') ? 1 : 0);
+    let strafeInput = (pressed.has('d') ? 1 : 0) - (pressed.has('a') ? 1 : 0);
     let turnInput = (pressed.has('arrowleft') ? 1 : 0) - (pressed.has('arrowright') ? 1 : 0);
 
-    /* Piloto automático (modo presentación): gira hacia el siguiente punto y
-       avanza cuando lo tiene de frente. Si un obstáculo lo frena demasiado
-       tiempo, descarta el punto para no quedarse atascado. */
+    /* Piloto automático (modo presentación): se desplaza hacia el siguiente
+       punto SIN girar el cuerpo (pasos laterales, como una persona con bastón
+       que esquiva algo), así los sensores siguen mirando el camino y no la
+       pared. Si un obstáculo lo frena demasiado tiempo, descarta el punto
+       para no quedarse atascado. */
     const pilot = live.autopilot;
     const autoTurn = (target: number) => {
       const err = Math.atan2(Math.sin(target - heading.current), Math.cos(target - heading.current));
@@ -970,14 +1007,19 @@ function WorldContent({ scenario, resetKey, showRays }: { scenario: ScenarioId; 
         m.z = player.position.z;
         m.since = state.clock.elapsedTime;
       }
-      if (Math.hypot(dx, dz) < 18) {
+      const dist = Math.hypot(dx, dz);
+      if (dist < 12) {
         pilot.queue.shift();
         m.since = state.clock.elapsedTime;
       } else {
-        const err = autoTurn(Math.atan2(-dx, -dz));
-        if (err < 0.45) forwardInput = 1;
+        // Dirección al punto expresada en los ejes del usuario (frente / derecha).
+        const ux = dx / dist;
+        const uz = dz / dist;
+        const hNow = heading.current;
+        forwardInput = ux * -Math.sin(hNow) + uz * -Math.cos(hNow);
+        strafeInput = ux * Math.cos(hNow) + uz * -Math.sin(hNow);
         const progress = Math.hypot(player.position.x - m.x, player.position.z - m.z);
-        if (progress > 8 || err >= 0.45) {
+        if (progress > 8) {
           m.x = player.position.x;
           m.z = player.position.z;
           m.since = state.clock.elapsedTime;
@@ -987,6 +1029,7 @@ function WorldContent({ scenario, resetKey, showRays }: { scenario: ScenarioId; 
         }
       }
       turnInput = 0;
+      if (pilot.face !== null) autoTurn(pilot.face);
     } else if (!pilot.hold && pilot.face !== null) {
       if (autoTurn(pilot.face) < 0.01) pilot.face = null;
       turnInput = 0;
@@ -1004,7 +1047,8 @@ function WorldContent({ scenario, resetKey, showRays }: { scenario: ScenarioId; 
     const nextZ = player.position.z + (fz * forwardInput + rz * strafeInput) * speed * dt;
 
     /* Posición actual del auto que invade el cruce (null si no está). */
-    const carX = invader ? invaderCarX(state.clock.elapsedTime, invader.position[0]) : null;
+    const signalT = state.clock.elapsedTime - live.signalEpoch;
+    const carX = invader ? invaderCarX(signalT, invader.position[0]) : null;
     const carHits = (x: number, z: number) =>
       invader !== null &&
       carX !== null &&
@@ -1058,17 +1102,19 @@ function WorldContent({ scenario, resetKey, showRays }: { scenario: ScenarioId; 
 
     /* ---- semáforo y paso de cebra (lo que "ve" la cámara Edge AI) ---- */
     if (signals.length > 0) {
-      const sig = signalAt(state.clock.elapsedTime);
+      const sig = signalAt(signalT);
       live.signalColor = sig.color;
       live.signalFlashing = sig.flashing;
-      // El semáforo más cercano delante, a ≤ 6 m y dentro de ±35°.
+      // El semáforo más cercano delante, a ≤ 10 m y dentro de ±40°: la cámara
+      // distingue la luz a esa distancia, así que al llegar al bordillo ya ve
+      // el semáforo de enfrente (antes, a 6.4 m, quedaba fuera de alcance).
       let nearest = Infinity;
       for (const obj of signals) {
         const dx = obj.position[0] - player.position.x;
         const dz = obj.position[1] - player.position.z;
         const ahead = dx * fx + dz * fz;
         const dist = Math.hypot(dx, dz);
-        if (ahead > 0 && dist < 600 && ahead / dist > Math.cos(0.61)) nearest = Math.min(nearest, dist);
+        if (ahead > 0 && dist < SIGNAL_RANGE_CM && ahead / dist > Math.cos(0.7)) nearest = Math.min(nearest, dist);
       }
       live.signalInView = Number.isFinite(nearest);
       live.signalDistanceCm = Number.isFinite(nearest) ? nearest : 0;
@@ -1182,29 +1228,77 @@ function WorldContent({ scenario, resetKey, showRays }: { scenario: ScenarioId; 
       }
     }
 
+    /* Haz alto (cabeza): abanico inclinado hacia arriba que "ve" lo que cuelga
+       a la altura de la cabeza (ramas, toldos, letreros), por donde pasan los
+       rayos horizontales y el bastón. Se mide la distancia HORIZONTAL, que es
+       la que el usuario tiene para frenar. */
+    const headDirs: THREE.Vector3[] = [];
+    const headDists: number[] = [];
+    /* Rayos a la cintura y al ras del LiDAR en las MISMAS direcciones que el
+       abanico: lo que también llega a esa altura (una persona, un poste, la
+       pared, un auto) apoya en el suelo y no es un obstáculo "colgante",
+       aunque el haz alto lo toque antes. Una rama o un toldo no llegan. */
+    const originWaist = new THREE.Vector3(player.position.x, WAIST_CM, player.position.z);
+    const lowAt = HEAD_YAWS.map((yaw) => {
+      const dir = new THREE.Vector3(-Math.sin(h + yaw), 0, -Math.cos(h + yaw));
+      let low = 400;
+      for (const origin of [originWaist, originLidar]) {
+        raycaster.set(origin, dir);
+        raycaster.far = 400;
+        for (const hit of raycaster.intersectObject(hall, true)) {
+          if (!tagOf(hit.object) || hit.distance < 3) continue;
+          low = Math.min(low, hit.distance);
+          break;
+        }
+      }
+      return low;
+    });
+    let upMin = 400;
+    let upObject: THREE.Object3D | null = null;
+    let upPoint: THREE.Vector3 | null = null;
+    const headHits: { flat: number; side: number }[] = [];
+    for (const elev of HEAD_ELEVATIONS) {
+      HEAD_YAWS.forEach((yaw, k) => {
+        const dir = new THREE.Vector3(-Math.sin(h + yaw) * Math.cos(elev), Math.sin(elev), -Math.cos(h + yaw) * Math.cos(elev));
+        raycaster.set(originUs, dir);
+        // Hasta 2.3 m por delante y sólo hasta 2 m de altura: lo que cuelga
+        // más alto (el cabezal del semáforo, un letrero alto) no golpea la cabeza.
+        raycaster.far = Math.min(230 / Math.cos(elev), (HEAD_TOP_CM - US_MOUNT_CM) / Math.sin(elev));
+        let along = raycaster.far;
+        for (const hit of raycaster.intersectObject(hall, true)) {
+          const tag = tagOf(hit.object);
+          if (!tag || tag.sensor === 'lidar' || hit.distance < 3) continue;
+          along = hit.distance;
+          const flat = hit.distance * Math.cos(elev);
+          if (flat + 25 < lowAt[k]) {
+            headHits.push({ flat, side: clamp(-yaw / 0.16, -1, 1) });
+            if (flat < upMin) {
+              upMin = flat;
+              upObject = hit.object;
+              upPoint = hit.point.clone();
+            }
+          }
+          break;
+        }
+        headDirs.push(dir);
+        headDists.push(along);
+      });
+    }
+    // Lado: media de los rayos que tocan el obstáculo cerca del mínimo. Una
+    // rama que cruza delante da ~0 (al frente), no el lado de una hoja suelta.
+    const near = headHits.filter((hit) => hit.flat < upMin + 20);
+    const upSide = near.length > 0 ? near.reduce((sum, hit) => sum + hit.side, 0) / near.length : 0;
+    live.headObstacle = upMin < 230;
+    live.headDistanceCm = upMin;
+    live.headSide = upSide;
+    if (live.headObstacle && upMin < usMin) {
+      usMin = upMin;
+      usSide = upSide;
+    }
+    // Se publica DESPUÉS de sumar el haz alto: antes el kernel recibía sólo los
+    // rayos horizontales y nunca veía la distancia a una rama o un toldo.
     live.worldUsCm = usMin;
     live.worldLidarCm = lidarMin;
-    /* Haz del ultrasonido inclinado 12° hacia arriba: el HC-SR04 abre ~±15°,
-       así que también "ve" lo que cuelga a la altura de la cabeza (ramas,
-       toldos, letreros) por donde pasan los rayos horizontales y el bastón. */
-    const upDir = new THREE.Vector3(-Math.sin(h) * Math.cos(0.21), Math.sin(0.21), -Math.cos(h) * Math.cos(0.21));
-    raycaster.set(originUs, upDir);
-    raycaster.far = 400;
-    let upDist = 400;
-    for (const hit of raycaster.intersectObject(hall, true)) {
-      const tag = tagOf(hit.object);
-      if (!tag || tag.sensor === 'lidar' || hit.distance < 3) continue;
-      upDist = hit.distance;
-      break;
-    }
-    usDirs.push(upDir);
-    usDists.push(upDist);
-    const lowMin = Math.min(usMin, lidarMin);
-    live.headObstacle = upDist < 300 && upDist + 25 < lowMin;
-    if (upDist < usMin) {
-      usMin = upDist;
-      usSide = 0;
-    }
 
     live.obstacleSide = usMin <= lidarMin ? usSide : lidarSide;
 
@@ -1318,6 +1412,30 @@ function WorldContent({ scenario, resetKey, showRays }: { scenario: ScenarioId; 
       (usLines.current.material as THREE.LineBasicMaterial).color.set('#8be9ff');
     }
     if (floorLines.current) floorLines.current.visible = showRays;
+    if (headLines.current) {
+      headLines.current.visible = showRays;
+      writeRays(headGeometry, originUs, headDirs, headDists);
+      const mat = headLines.current.material as THREE.LineBasicMaterial;
+      mat.color.set(live.headObstacle ? '#ff5fd2' : '#ffa8e8');
+      mat.opacity = live.headObstacle ? 0.95 : 0.35;
+    }
+    /* Obstáculo alto detectado: caja pulsante alrededor del objeto y punto
+       donde lo toca el haz, para que se vea qué está avisando el lente. */
+    const headTarget = live.headObstacle ? findTagged(upObject) : null;
+    if (headBox.current) {
+      headBox.current.visible = headTarget !== null;
+      if (headTarget) {
+        const box = new THREE.Box3().setFromObject(headTarget);
+        const size = box.getSize(new THREE.Vector3());
+        box.getCenter(headBox.current.position);
+        headBox.current.scale.set(size.x + 10, size.y + 10, size.z + 10);
+      }
+    }
+    if (headBoxMat.current) headBoxMat.current.opacity = 0.55 + Math.sin(state.clock.elapsedTime * 8) * 0.35;
+    if (headDot.current) {
+      headDot.current.visible = live.headObstacle && upPoint !== null;
+      if (upPoint) headDot.current.position.copy(upPoint);
+    }
     if (lidarLines.current) {
       lidarLines.current.visible = showRays;
       writeRays(lidarGeometry, originLidar, lidarDirs, lidarDists);
@@ -1326,7 +1444,9 @@ function WorldContent({ scenario, resetKey, showRays }: { scenario: ScenarioId; 
 
     if (hitRef.current) {
       const markerDistance = live.level === 'idle' ? usMin : live.distanceCm;
-      const show = live.level !== 'idle' && markerDistance < 320;
+      // Con un obstáculo colgante el punto rosa ya marca el impacto, arriba:
+      // el aro rojo a ras de suelo lo situaría en el sitio equivocado.
+      const show = live.level !== 'idle' && markerDistance < 320 && !live.headObstacle;
       hitRef.current.visible = show && showRays;
       if (show) {
         hitRef.current.position.set(
@@ -1434,6 +1554,18 @@ function WorldContent({ scenario, resetKey, showRays }: { scenario: ScenarioId; 
       <lineSegments ref={floorLines} geometry={floorGeometry} frustumCulled={false} renderOrder={3}>
         <lineBasicMaterial color="#ffc861" transparent opacity={0.85} />
       </lineSegments>
+
+      <lineSegments ref={headLines} geometry={headGeometry} frustumCulled={false} renderOrder={3}>
+        <lineBasicMaterial color="#ffa8e8" transparent opacity={0.35} depthWrite={false} />
+      </lineSegments>
+      <mesh ref={headBox} visible={false} renderOrder={5}>
+        <boxGeometry args={[1, 1, 1]} />
+        <meshBasicMaterial ref={headBoxMat} color="#ff5fd2" wireframe transparent opacity={0.8} depthTest={false} toneMapped={false} />
+      </mesh>
+      <mesh ref={headDot} visible={false} renderOrder={6}>
+        <sphereGeometry args={[6, 16, 12]} />
+        <meshBasicMaterial color="#ff5fd2" depthTest={false} toneMapped={false} />
+      </mesh>
 
       <mesh ref={hitRef} position={[0, US_MOUNT_CM, -100]} renderOrder={4}>
         <ringGeometry args={[16, 24, 32]} />

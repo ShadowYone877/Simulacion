@@ -103,8 +103,8 @@ class AudioEngine {
   }
 
   /** Obstáculo a la altura de la cabeza: tres pips agudos que suben. */
-  headTone(): void {
-    [1100, 1320, 1560].forEach((f, i) => window.setTimeout(() => this.tone(f, 60, 'sine', 0.16), i * 85));
+  headTone(pan = 0): void {
+    [1100, 1320, 1560].forEach((f, i) => window.setTimeout(() => this.tone(f, 60, 'sine', 0.16, pan), i * 85));
   }
 
   lowBatteryTone(): void {
@@ -131,6 +131,15 @@ const budgetMs = (text: string): number => 4000 + text.length * 160;
 const MIN_GAP_MS = 1400;
 /** Antigüedad máxima de un aviso en espera: si llega tarde ya no sirve. */
 const STALE_MS = 2500;
+/**
+ * El estado del semáforo (prioridad ≥ 3) sigue siendo cierto aunque espere
+ * más: la frase anterior ("Semáforo a 6 metros, verde ya iniciado…") dura
+ * unos 3 s y descartaba el cambio de luz que llegaba mientras tanto. Si la luz
+ * vuelve a cambiar, el aviso nuevo sustituye al de la ranura.
+ */
+const STALE_INFO_MS = 6000;
+/** Desde esta prioridad un aviso interrumpido por otro urgente se retoma después. */
+const RESUME_PRIORITY = 3;
 /** Desde esta prioridad (peligro) el aviso interrumpe al que se está diciendo. */
 const PREEMPT_PRIORITY = 4;
 
@@ -162,6 +171,8 @@ class SpeechEngine {
   private readonly reported = new Set<string>();
   /** Mensajes de diagnóstico para la consola serial del simulador. */
   onStatus: ((message: string) => void) | null = null;
+  /** Se llama cuando un enunciado EMPIEZA a sonar de verdad (subtítulos). */
+  onSpeak: ((text: string) => void) | null = null;
 
   private report(message: string): void {
     if (this.reported.has(message)) return;
@@ -274,7 +285,7 @@ class SpeechEngine {
   private flush(): void {
     if (!this.queuedText) return;
     const now = performance.now();
-    if (now - this.queuedAt > STALE_MS) {
+    if (now - this.queuedAt > (this.queuedPriority >= RESUME_PRIORITY ? STALE_INFO_MS : STALE_MS)) {
       this.queuedText = null;
       return;
     }
@@ -321,8 +332,12 @@ class SpeechEngine {
    * speak() inmediatamente posterior a cancel(): por eso la breve espera.
    */
   private preempt(text: string, priority: number): void {
-    this.queuedText = null;
-    this.queuedPriority = 0;
+    // Un aviso del semáforo cortado a medias se repite después del urgente.
+    const resume = this.startedAt > 0 && this.currentPriority >= RESUME_PRIORITY && this.lastText !== text ? this.lastText : null;
+    const resumePriority = this.currentPriority;
+    this.queuedText = resume;
+    this.queuedAt = performance.now();
+    this.queuedPriority = resume ? resumePriority : 0;
     this.startedAt = 0;
     this.synth()?.cancel();
     if (this.preemptTimer !== null) window.clearTimeout(this.preemptTimer);
@@ -348,6 +363,7 @@ class SpeechEngine {
       this.startCheck = null;
       this.retried = false;
       audioEngine.duck(true);
+      this.onSpeak?.(text);
     };
     utterance.onend = () => {
       this.startedAt = 0;

@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { live } from '../engine/live';
 import { useSimStore } from '../store/useSimStore';
-import { DEMO_SCRIPT, type DemoAction } from './script';
+import { DEMO_SCRIPT, type DemoStep } from './script';
 
 const TICK_MS = 100;
+/** Tiempo que permanece en pantalla lo último que dijo la voz (ms). */
+const VOICE_SHOW_MS = 4500;
 
 /** Detiene al usuario y olvida los puntos pendientes del piloto automático. */
 function clearPilot(): void {
@@ -12,47 +14,39 @@ function clearPilot(): void {
   live.autopilot.hold = false;
 }
 
-function runAction(action: DemoAction, setCaption: (text: string) => void): void {
-  const store = useSimStore.getState();
-  switch (action.type) {
-    case 'walk':
-      live.autopilot.queue = action.points.map(([x, z]) => [x, z] as [number, number]);
-      break;
-    case 'face':
-      live.autopilot.face = action.heading;
-      break;
-    case 'vision':
-      store.triggerVision(action.label);
-      break;
-    case 'battery':
-      store.setBattery(action.pct);
-      break;
-    case 'view':
-      store.setView(action.view);
-      break;
-    case 'userView':
-      store.setUserView(action.view);
-      break;
-    case 'caption':
-      setCaption(action.text);
-      break;
-  }
+/** Primer aviso del kernel posterior a `since` que encaje con `pattern` (su instante, o 0). */
+function spokeSince(pattern: RegExp, since: number): number {
+  return useSimStore.getState().speechLog.find((entry) => entry.at > since && pattern.test(entry.text))?.at ?? 0;
 }
 
 /**
- * Modo presentación: reproduce el guion de `script.ts` escena por escena,
- * mueve al usuario con el piloto automático y muestra subtítulos para el
- * público. Teclas (también las de un presentador inalámbrico):
+ * Modo presentación: reproduce el guion de `script.ts` paso a paso, mueve al
+ * usuario con el piloto automático y muestra dos líneas para el público: la
+ * narración y, debajo, lo que la voz del lente está diciendo en ese momento.
+ * Teclas (también las de un presentador inalámbrico):
  * Espacio = pausa · AvPág / N = siguiente · RePág / P = anterior · Esc = salir.
  */
 export function DemoDirector() {
   const active = useSimStore((state) => state.demoActive);
+  const voiceLine = useSimStore((state) => state.voiceLine);
+  const speechEnabled = useSimStore((state) => state.speechEnabled);
+  const speechLog = useSimStore((state) => state.speechLog);
   const [index, setIndex] = useState(0);
   const [playing, setPlaying] = useState(true);
   const [caption, setCaption] = useState('');
-  const [progress, setProgress] = useState(0);
-  const elapsed = useRef(0);
-  const fired = useRef(0);
+  const [stepPos, setStepPos] = useState(0);
+  const [, setClock] = useState(0);
+  /** Paso actual y cuánto tiempo (de reproducción) lleva activo. */
+  const step = useRef(0);
+  const stepElapsed = useRef(0);
+  /** Instante (performance.now) en que empezó el paso: base de los `on`. */
+  const stepStartedAt = useRef(0);
+  /** Inicio de la escena: un aviso de la escena anterior nunca cuenta. */
+  const sceneStartedAt = useRef(0);
+  /** Cuándo se oyó el aviso que espera el paso `on` actual (0 = todavía no). */
+  const heardAt = useRef(0);
+  /** Instante del último aviso que cumplió un `on`: el siguiente sólo acepta avisos posteriores. */
+  const lastMatchAt = useRef(0);
 
   const startScene = useCallback((next: number) => {
     const total = DEMO_SCRIPT.length;
@@ -64,11 +58,15 @@ export function DemoDirector() {
     if (scene.view) store.setView(scene.view);
     const userView = scene.userView ?? 'off';
     if (store.userView !== userView) store.setUserView(userView);
-    elapsed.current = 0;
-    fired.current = 0;
+    step.current = 0;
+    heardAt.current = 0;
+    stepElapsed.current = 0;
+    stepStartedAt.current = performance.now();
+    sceneStartedAt.current = stepStartedAt.current;
+    lastMatchAt.current = 0;
     setIndex(i);
-    setCaption(scene.caption);
-    setProgress(0);
+    setCaption('');
+    setStepPos(0);
   }, []);
 
   const stop = useCallback(() => {
@@ -99,23 +97,80 @@ export function DemoDirector() {
     };
   }, [active, startScene]);
 
-  /* Reloj del guion. */
+  /* Motor del guion: ejecuta pasos hasta encontrar uno que tenga que esperar. */
   useEffect(() => {
     if (!active || !playing) return;
     live.autopilot.hold = false;
     let last = performance.now();
     const timer = window.setInterval(() => {
-      const scene = DEMO_SCRIPT[index];
-      // Tiempo real (acotado): el guion no se retrasa si el navegador va justo.
       const now = performance.now();
-      elapsed.current += Math.min(now - last, 250);
+      // Tiempo real (acotado): el guion no se retrasa si el navegador va justo.
+      stepElapsed.current += Math.min(now - last, 250);
       last = now;
-      while (fired.current < scene.actions.length && scene.actions[fired.current].at <= elapsed.current) {
-        runAction(scene.actions[fired.current].action, setCaption);
-        fired.current += 1;
+      const steps = DEMO_SCRIPT[index].steps;
+      const store = useSimStore.getState();
+
+      const advance = () => {
+        step.current += 1;
+        stepElapsed.current = 0;
+        stepStartedAt.current = now;
+        heardAt.current = 0;
+      };
+
+      for (let guard = 0; guard < 20 && step.current < steps.length; guard += 1) {
+        const current: DemoStep = steps[step.current];
+        const elapsed = stepElapsed.current;
+        let done = true;
+        switch (current.type) {
+          case 'caption':
+            setCaption(current.text);
+            break;
+          case 'walk':
+            live.autopilot.queue = current.points.map(([x, z]) => [x, z] as [number, number]);
+            break;
+          case 'arrive':
+            done = live.autopilot.queue.length === 0 || elapsed >= current.timeoutMs;
+            break;
+          case 'wait':
+            done = elapsed >= current.ms;
+            break;
+          case 'on': {
+            // Vale un aviso llegado hasta 4 s antes de este paso (mientras el
+            // subtítulo anterior seguía en pantalla), pero nunca uno de la
+            // escena anterior ni el que ya cumplió el paso previo.
+            if (heardAt.current === 0) {
+              const since = Math.max(sceneStartedAt.current, lastMatchAt.current, stepStartedAt.current - 4000);
+              const at = spokeSince(current.speech, since);
+              if (at > 0) {
+                lastMatchAt.current = at;
+                heardAt.current = now;
+                setCaption(current.caption);
+              }
+            }
+            // Oído: el subtítulo se queda en pantalla un mínimo para poder leerlo.
+            done = heardAt.current > 0 ? now - heardAt.current >= current.holdMs : elapsed >= current.timeoutMs;
+            break;
+          }
+          case 'vision':
+            store.triggerVision(current.label);
+            break;
+          case 'battery':
+            store.setBattery(current.pct);
+            break;
+          case 'view':
+            store.setView(current.view);
+            break;
+          case 'userView':
+            store.setUserView(current.view);
+            break;
+        }
+        if (!done) break;
+        advance();
       }
-      setProgress(Math.min(1, elapsed.current / scene.durationMs));
-      if (elapsed.current >= scene.durationMs) startScene(index + 1);
+
+      setStepPos(step.current / steps.length);
+      setClock(now);
+      if (step.current >= steps.length) startScene(index + 1);
     }, TICK_MS);
     return () => {
       window.clearInterval(timer);
@@ -144,12 +199,20 @@ export function DemoDirector() {
   if (!active) return null;
   const scene = DEMO_SCRIPT[index];
 
+  /* Lo que dice la voz: el enunciado que de verdad empezó a sonar. Sin voz
+     activada (o sin voces en el sistema) se muestra lo que el lente decidió decir. */
+  const now = performance.now();
+  const lastLogged = speechLog[speechLog.length - 1];
+  const spoken = speechEnabled && voiceLine ? voiceLine : lastLogged ?? null;
+  // Sólo lo dicho en esta escena: nada de arrastrar la última frase de la anterior.
+  const showVoice = spoken !== null && spoken.at >= sceneStartedAt.current && now - spoken.at < VOICE_SHOW_MS;
+
   return (
-    <div className="demo" role="region" aria-label="Presentación automática" aria-live="polite">
+    <div className="demo" role="region" aria-label="Presentación automática">
       <div className="demo-steps" aria-hidden="true">
         {DEMO_SCRIPT.map((_, i) => (
           <span key={i} className={`demo-step ${i < index ? 'is-done' : ''}`}>
-            <i style={{ width: i < index ? '100%' : i === index ? `${progress * 100}%` : '0%' }} />
+            <i style={{ width: i < index ? '100%' : i === index ? `${stepPos * 100}%` : '0%' }} />
           </span>
         ))}
       </div>
@@ -160,7 +223,13 @@ export function DemoDirector() {
         </span>
         <div className="demo-text">
           <h2>{scene.title}</h2>
-          <p key={caption}>{caption}</p>
+          <p key={caption} aria-live="polite">
+            {caption}
+          </p>
+          <div className={`demo-voice ${showVoice ? 'is-on' : ''}`} aria-hidden="true">
+            <span className="demo-voice-tag">Voz del lente</span>
+            <q key={spoken?.at}>{showVoice && spoken ? spoken.text : '…'}</q>
+          </div>
         </div>
         <div className="demo-controls">
           <button type="button" onClick={() => startScene(index - 1)} title="Escena anterior (RePág)" aria-label="Escena anterior">

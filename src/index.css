@@ -1755,5 +1755,86 @@ kbd {
 
 /* Durante la presentación, los motores y avisos del modo ceguera suben por encima de los subtítulos. */
 body:has(.demo) .userview {
-  padding-bottom: 150px;
+  padding-bottom: 190px;
+}
+
+/* Aviso visual de obstáculo a la altura de la cabeza (haz alto). */
+.head-alert {
+  position: absolute;
+  top: 46px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  border: 1px solid rgba(255, 95, 210, 0.6);
+  border-radius: 8px;
+  background: rgba(40, 8, 32, 0.85);
+  color: #ffd1f1;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.head-alert i {
+  font-style: normal;
+  color: #ff5fd2;
+  animation: head-pulse 0.6s ease-in-out infinite alternate;
+}
+
+.head-alert em {
+  font-style: normal;
+  font-weight: 400;
+  color: #f4a6dd;
+}
+
+@keyframes head-pulse {
+  to {
+    opacity: 0.35;
+  }
+}
+
+/* Presentación: lo que dice la voz del lente. */
+.demo-voice {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  opacity: 0.4;
+  transition: opacity 0.25s;
+}
+
+.demo-voice.is-on {
+  opacity: 1;
+}
+
+.demo-voice-tag {
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--dim);
+  white-space: nowrap;
+}
+
+.demo-voice q {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--amber);
+  quotes: '«' '»';
+}
+
+.demo-voice.is-on q {
+  animation: demo-in 0.3s ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .head-alert i,
+  .demo-voice.is-on q {
+    animation: none;
+  }
 }

@@ -34,6 +34,15 @@ export const live = {
   obstacleSide: 0,
   /** El obstáculo más cercano sólo lo ve el haz inclinado hacia arriba: está a la altura de la cabeza. */
   headObstacle: false,
+  /** Distancia horizontal (cm) al obstáculo alto más cercano que ve el abanico superior. */
+  headDistanceCm: 400,
+  /** Lado de ese obstáculo alto (-1 izq … 1 der). */
+  headSide: 0,
+  /**
+   * Instante (s, reloj de la escena) en que arrancó el ciclo del semáforo:
+   * cada carga de escenario lo reinicia, así el ciclo empieza siempre en rojo.
+   */
+  signalEpoch: 0,
   /** Reloj propio de cada agente móvil (s): se detiene mientras cede el paso. */
   agentTime: new Map<string, number>(),
   /** ToF de suelo: rayo más anómalo de los tres y su lado (-1 izq … 1 der). */
