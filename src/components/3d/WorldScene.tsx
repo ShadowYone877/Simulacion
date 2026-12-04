@@ -790,7 +790,7 @@ function writeRays(geometry: THREE.BufferGeometry, origin: THREE.Vector3, dirs: 
   attr.needsUpdate = true;
 }
 
-function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: boolean }) {
+function WorldContent({ scenario, resetKey, showRays }: { scenario: ScenarioId; resetKey: number; showRays: boolean }) {
   const hallRef = useRef<THREE.Group>(null);
   const playerRef = useRef<THREE.Group>(null);
   const coneRef = useRef<THREE.Mesh>(null);
@@ -818,6 +818,8 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
 
   const keys = useRef<Set<string>>(new Set());
   const heading = useRef(0);
+  /** Última posición con avance real del piloto automático (detección de atasco). */
+  const pilotStall = useRef({ x: 0, z: 0, since: 0, queue: null as [number, number][] | null });
   const follow = useRef(new THREE.Vector3(0, 205, 230));
   const pinchRef = useRef(0);
   const visionCooldown = useRef<Map<string, number>>(new Map());
@@ -881,7 +883,7 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
     visionCooldown.current.clear();
     announced.current.clear();
     live.agentTime.clear();
-  }, [scenario]);
+  }, [scenario, resetKey]);
 
   /* Teclado. */
   useEffect(() => {
@@ -943,9 +945,52 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
 
     /* ---- movimiento del usuario ---- */
     const pressed = keys.current;
-    const forwardInput = (pressed.has('w') || pressed.has('arrowup') ? 1 : 0) - (pressed.has('s') || pressed.has('arrowdown') ? 1 : 0);
+    let forwardInput = (pressed.has('w') || pressed.has('arrowup') ? 1 : 0) - (pressed.has('s') || pressed.has('arrowdown') ? 1 : 0);
     const strafeInput = (pressed.has('d') ? 1 : 0) - (pressed.has('a') ? 1 : 0);
-    const turnInput = (pressed.has('arrowleft') ? 1 : 0) - (pressed.has('arrowright') ? 1 : 0);
+    let turnInput = (pressed.has('arrowleft') ? 1 : 0) - (pressed.has('arrowright') ? 1 : 0);
+
+    /* Piloto automático (modo presentación): gira hacia el siguiente punto y
+       avanza cuando lo tiene de frente. Si un obstáculo lo frena demasiado
+       tiempo, descarta el punto para no quedarse atascado. */
+    const pilot = live.autopilot;
+    const autoTurn = (target: number) => {
+      const err = Math.atan2(Math.sin(target - heading.current), Math.cos(target - heading.current));
+      heading.current += clamp(err, -2.4 * dt, 2.4 * dt);
+      return Math.abs(err);
+    };
+    if (!pilot.hold && pilot.queue.length > 0) {
+      const [tx, tz] = pilot.queue[0];
+      const dx = tx - player.position.x;
+      const dz = tz - player.position.z;
+      const m = pilotStall.current;
+      if (m.queue !== pilot.queue) {
+        // Caminata nueva: el temporizador de atasco arranca desde aquí.
+        m.queue = pilot.queue;
+        m.x = player.position.x;
+        m.z = player.position.z;
+        m.since = state.clock.elapsedTime;
+      }
+      if (Math.hypot(dx, dz) < 18) {
+        pilot.queue.shift();
+        m.since = state.clock.elapsedTime;
+      } else {
+        const err = autoTurn(Math.atan2(-dx, -dz));
+        if (err < 0.45) forwardInput = 1;
+        const progress = Math.hypot(player.position.x - m.x, player.position.z - m.z);
+        if (progress > 8 || err >= 0.45) {
+          m.x = player.position.x;
+          m.z = player.position.z;
+          m.since = state.clock.elapsedTime;
+        } else if (state.clock.elapsedTime - m.since > 2.2) {
+          pilot.queue.shift();
+          m.since = state.clock.elapsedTime;
+        }
+      }
+      turnInput = 0;
+    } else if (!pilot.hold && pilot.face !== null) {
+      if (autoTurn(pilot.face) < 0.01) pilot.face = null;
+      turnInput = 0;
+    }
 
     heading.current += turnInput * dt * 1.9;
     const h = heading.current;
@@ -1400,6 +1445,7 @@ function WorldContent({ scenario, showRays }: { scenario: ScenarioId; showRays: 
 
 export function WorldScene() {
   const scenario = useSimStore((state) => state.scenario);
+  const resetKey = useSimStore((state) => state.scenarioNonce);
   const showRays = useSimStore((state) => state.showRays);
   const ambience = SCENARIOS[scenario].ambience;
 
@@ -1414,7 +1460,7 @@ export function WorldScene() {
           las paredes (decaimiento cuadrático) y el muro se veía casi negro. */}
       <directionalLight position={[-360, 240, -300]} intensity={0.95} color={ambience.accent} />
       <directionalLight position={[360, 240, -300]} intensity={0.95} color={ambience.accent} />
-      <WorldContent scenario={scenario} showRays={showRays} />
+      <WorldContent scenario={scenario} resetKey={resetKey} showRays={showRays} />
     </Canvas>
   );
 }

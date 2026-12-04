@@ -12,6 +12,8 @@ export type UserView = 'off' | 'baja' | 'ciega';
 interface SimState {
   view: ViewMode;
   scenario: ScenarioId;
+  /** Aumenta en cada carga de escenario (aunque se repita): reubica al usuario. */
+  scenarioNonce: number;
   sensorMode: 'world' | 'manual';
   manualUsCm: number;
   manualLidarCm: number;
@@ -26,6 +28,8 @@ interface SimState {
   sensorNoise: boolean;
   medianFilter: boolean;
   paused: boolean;
+  /** Modo presentación: el guion automático controla la simulación. */
+  demoActive: boolean;
   telemetry: Telemetry;
   logs: LogEntry[];
   logSeq: number;
@@ -46,6 +50,7 @@ interface SimState {
   setSensorNoise: (on: boolean) => void;
   setMedianFilter: (on: boolean) => void;
   setPaused: (on: boolean) => void;
+  setDemoActive: (on: boolean) => void;
   applyTelemetry: (telemetry: Telemetry) => void;
   pushLogs: (lines: { level: LogLevel; text: string }[]) => void;
   pushLog: (level: LogLevel, text: string) => void;
@@ -93,6 +98,7 @@ function stamp(): string {
 export const useSimStore = create<SimState>()((set, get) => ({
   view: 'split',
   scenario: 'inicial',
+  scenarioNonce: 0,
   sensorMode: 'world',
   manualUsCm: SCENARIOS.inicial.usCm,
   manualLidarCm: SCENARIOS.inicial.lidarCm,
@@ -107,6 +113,7 @@ export const useSimStore = create<SimState>()((set, get) => ({
   sensorNoise: true,
   medianFilter: true,
   paused: false,
+  demoActive: false,
   telemetry: initialTelemetry,
   logs: [],
   logSeq: 0,
@@ -120,13 +127,14 @@ export const useSimStore = create<SimState>()((set, get) => ({
     live.player.heading = 0;
     live.worldUsCm = scenario.usCm;
     live.worldLidarCm = scenario.lidarCm;
-    set({
+    set((state) => ({
       scenario: id,
+      scenarioNonce: state.scenarioNonce + 1,
       sensorMode: 'world',
       manualUsCm: scenario.usCm,
       manualLidarCm: scenario.lidarCm,
       batteryPct: scenario.batteryPct,
-    });
+    }));
     get().pushLog('sistema', `[ESCENARIO ${id === 'inicial' ? 'INICIAL' : id}] ${scenario.hint}`);
   },
 
@@ -172,6 +180,7 @@ export const useSimStore = create<SimState>()((set, get) => ({
     get().pushLog('sistema', on ? '[SENSORES] Filtro de mediana activado (US 5 · LiDAR 3 · suelo 3)' : '[SENSORES] Filtro de mediana desactivado');
   },
   setPaused: (on) => set({ paused: on }),
+  setDemoActive: (on) => set({ demoActive: on }),
 
   applyTelemetry: (telemetry) => set({ telemetry }),
 
