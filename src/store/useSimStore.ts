@@ -30,6 +30,10 @@ interface SimState {
   paused: boolean;
   /** Modo presentación: el guion automático controla la simulación. */
   demoActive: boolean;
+  /** Lo que la voz está diciendo ahora mismo (subtítulos de la presentación). */
+  voiceLine: { text: string; at: number } | null;
+  /** Avisos que el kernel decidió locutar (últimos 12), para sincronizar el guion. */
+  speechLog: { text: string; at: number }[];
   telemetry: Telemetry;
   logs: LogEntry[];
   logSeq: number;
@@ -51,6 +55,8 @@ interface SimState {
   setMedianFilter: (on: boolean) => void;
   setPaused: (on: boolean) => void;
   setDemoActive: (on: boolean) => void;
+  setVoiceLine: (text: string) => void;
+  noteSpeech: (text: string) => void;
   applyTelemetry: (telemetry: Telemetry) => void;
   pushLogs: (lines: { level: LogLevel; text: string }[]) => void;
   pushLog: (level: LogLevel, text: string) => void;
@@ -114,6 +120,8 @@ export const useSimStore = create<SimState>()((set, get) => ({
   medianFilter: true,
   paused: false,
   demoActive: false,
+  voiceLine: null,
+  speechLog: [],
   telemetry: initialTelemetry,
   logs: [],
   logSeq: 0,
@@ -181,6 +189,8 @@ export const useSimStore = create<SimState>()((set, get) => ({
   },
   setPaused: (on) => set({ paused: on }),
   setDemoActive: (on) => set({ demoActive: on }),
+  setVoiceLine: (text) => set({ voiceLine: { text, at: performance.now() } }),
+  noteSpeech: (text) => set((state) => ({ speechLog: [...state.speechLog, { text, at: performance.now() }].slice(-12) })),
 
   applyTelemetry: (telemetry) => set({ telemetry }),
 

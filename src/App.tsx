@@ -42,11 +42,14 @@ export default function App() {
         if (result.audio.kind === 'critical') audioEngine.criticalAlarm(pan, closeness);
         else if (result.audio.kind === 'vision' && result.audio.label) audioEngine.visionTone(result.audio.label, pan);
         else if (result.audio.kind === 'floor') audioEngine.floorTone(result.audio.down ?? true, pan);
-        else if (result.audio.kind === 'head') audioEngine.headTone();
+        else if (result.audio.kind === 'head') audioEngine.headTone(pan);
         else if (result.audio.kind === 'lowbattery') audioEngine.lowBatteryTone();
       }
 
-      if (state.speechEnabled && result.speech) speechEngine.speak(result.speech.text, result.speech.priority);
+      if (result.speech) {
+        state.noteSpeech(result.speech.text);
+        if (state.speechEnabled) speechEngine.speak(result.speech.text, result.speech.priority);
+      }
     }, SAMPLE_PERIOD_MS);
 
     return () => {
@@ -59,8 +62,10 @@ export default function App() {
   /* Diagnóstico de la voz (qué voz se usa o por qué no suena) en la consola serial. */
   useEffect(() => {
     speechEngine.onStatus = (message) => useSimStore.getState().pushLog('sistema', message);
+    speechEngine.onSpeak = (text) => useSimStore.getState().setVoiceLine(text);
     return () => {
       speechEngine.onStatus = null;
+      speechEngine.onSpeak = null;
     };
   }, []);
 

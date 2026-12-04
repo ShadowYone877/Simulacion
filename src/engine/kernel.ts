@@ -60,6 +60,16 @@ interface KernelResult {
 
 /** Tras este tiempo sin avanzar, el usuario se considera detenido. */
 const STILL_AFTER_MS = 1200;
+/** Distancia (cm) a la que un obstáculo a la altura de la cabeza se avisa siempre. */
+const HEAD_WARN_CM = 150;
+/** Giro por muestra (rad) a partir del cual la IMU descarta el acercamiento medido. */
+const TURN_RAD_PER_TICK = 0.03;
+/** Pausa mínima entre dos avisos informativos automáticos iguales (ms). */
+const ANNOUNCE_REPEAT_MS = 45000;
+/** Tiempo sin ver el semáforo tras el que se olvida lo observado del ciclo (ms). */
+const SIGNAL_LOST_MS = 4000;
+/** Un verde visto empezar se considera "recién cambiado" durante este tiempo (ms). */
+const GREEN_FRESH_MS = 3000;
 /** Tiempo mínimo que una alerta crítica se mantiene (ms). */
 const CRITICAL_HOLD_MS = 1000;
 
@@ -137,6 +147,10 @@ export class MetaVisionKernel {
   /** Último "espera el siguiente": evita repetirlo con el intermitente. */
   private waitAdviceAt = 0;
   private readonly announcedAt = new Map<VisionLabel, number>();
+  /** Ciclo de semáforo observado (live.signalEpoch): uno nuevo reinicia la observación. */
+  private signalEpochSeen = -1;
+  /** Última carga de escenario vista (live.signalEpoch). */
+  private sceneEpochSeen = -1;
 
   private vision: VisionLabel | null = null;
   private visionUntil = 0;
@@ -165,7 +179,71 @@ export class MetaVisionKernel {
   private lastDistAt = 0;
   private closingCmS = 0;
   private lastHead = false;
+  private lastHeading = 0;
+  /** Última lectura válida del ToF de suelo. */
+  private lastFloorRaw = FLOOR_EXPECTED_CM;
   private criticalSeenAt = 0;
+
+  private resetScene(): void {
+    this.usFilter.reset();
+    this.lidarFilter.reset();
+    this.floorFilter.reset();
+    this.lastFloorRaw = FLOOR_EXPECTED_CM;
+    this.floorState = 'plano';
+    this.floorCandidate = 'plano';
+    this.floorCandidateCount = 0;
+    this.lastFloorHazard = 'plano';
+    this.lastPos = null;
+    this.approachCmS = 0;
+    this.closingCmS = 0;
+    this.lastDistAt = 0;
+    this.lastLevel = 'idle';
+    this.lastHead = false;
+    this.criticalSeenAt = 0;
+  }
+
+  private resetSignalWatch(): void {
+    this.signalWatching = false;
+    this.signalLostAt = 0;
+    this.sawRed = false;
+    this.lastSignalColor = null;
+    this.lastFlashing = false;
+    this.lastBlocked = false;
+    this.greenOnsetAt = 0;
+  }
+
+  /**
+   * Frase con el estado completo del semáforo a la vista: distancia, luz y
+   * qué hacer. Mismas reglas de seguridad que la máquina de estados: un verde
+   * sólo invita a cruzar si el lente lo vio empezar hace poco.
+   */
+  private signalStatus(color: SignalColor, flashing: boolean, blocked: boolean, now: number, withDistance: boolean): string {
+    const meters = Math.max(1, Math.round(live.signalDistanceCm / 100));
+    const where = withDistance ? `Semáforo a ${meters} ${meters === 1 ? 'metro' : 'metros'}, ` : '';
+    if (color === 'rojo') return `${where}rojo, espera`;
+    if (color === 'ambar') return `${where}ámbar, espera`;
+    if (blocked) return `${where}verde, pero hay un auto sobre el cruce, espera`;
+    if (flashing) return `${where}verde por terminar, espera`;
+    const fresh = this.greenOnsetAt > 0 && now - this.greenOnsetAt < GREEN_FRESH_MS;
+    return fresh ? `${where}verde, recién cambió` : `${where}verde ya iniciado, espera el siguiente`;
+  }
+
+  /**
+   * ToF de suelo: el VL53L1X marca cada medida con un RangeStatus y el
+   * firmware descarta las inválidas (sin señal de retorno = alcance máximo)
+   * repitiendo la última válida. Sin esto, dos ecos perdidos seguidos se
+   * leían como un hueco y salía un "Desnivel" con el usuario quieto en plano.
+   */
+  private readFloor(trueCm: number, input: KernelInput): number {
+    let raw = input.noise ? this.sensorNoise.apply(trueCm, FLOOR_NOISE) : trueCm;
+    if (input.noise && raw >= FLOOR_NOISE.max && trueCm < FLOOR_NOISE.max - 1) raw = this.lastFloorRaw;
+    this.lastFloorRaw = raw;
+    if (!input.filter) {
+      this.floorFilter.reset();
+      return raw;
+    }
+    return this.floorFilter.push(raw);
+  }
 
   /** Una lectura de sensor: ruido opcional y filtro de mediana opcional. */
   private read(
@@ -205,6 +283,14 @@ export class MetaVisionKernel {
     /* ---------------- Núcleo 0 · Percepción multimodal ---------------- */
     // Los sensores usan el escenario 3D sólo si la escena está publicando
     // lecturas frescas; si la vista de hardware está sola, caen al modo manual.
+    /* Escenario recargado (el usuario "aparece" en otro sitio): las lecturas
+       filtradas, el suelo y la velocidad del sitio anterior ya no valen. Sin
+       esto la escena nueva arrancaba con un "Desnivel" heredado, o sin el
+       "Alto" de un obstáculo que ya está delante. */
+    if (live.signalEpoch !== this.sceneEpochSeen) {
+      this.sceneEpochSeen = live.signalEpoch;
+      this.resetScene();
+    }
     const worldFresh = now - live.worldUpdatedAt < 250;
     const useWorld = input.mode === 'world' && worldFresh;
     const usRaw = useWorld ? live.worldUsCm : input.manualUsCm;
@@ -255,10 +341,15 @@ export class MetaVisionKernel {
        el tiempo de impacto aunque el usuario esté quieto. Saltos > 60 cm entre
        muestras son un objeto nuevo en el haz, no velocidad. */
     const nearCm = Math.min(clamp(sample.usCm, US_MIN_CM, US_MAX_CM), clamp(sample.lidarCm, LIDAR_MIN_CM, LIDAR_MAX_CM));
+    /* Compensación de giro (IMU): al girar la cabeza los rayos barren la
+       superficie del obstáculo y la distancia cambia sin que nada se acerque.
+       Esa variación no cuenta como velocidad de acercamiento. */
+    const turning = useWorld && Math.abs(Math.atan2(Math.sin(live.player.heading - this.lastHeading), Math.cos(live.player.heading - this.lastHeading))) > TURN_RAD_PER_TICK;
+    this.lastHeading = live.player.heading;
     if (this.lastDistAt > 0 && nearCm < 380) {
       const dt = (now - this.lastDistAt) / 1000;
       const jump = this.lastDistCm - nearCm;
-      const rate = dt > 0 && Math.abs(jump) < 60 ? jump / dt : 0;
+      const rate = dt > 0 && Math.abs(jump) < 60 && !turning ? jump / dt : 0;
       this.closingCmS += (clamp(rate, 0, 600) - this.closingCmS) * 0.22;
     } else {
       this.closingCmS *= 0.6;
@@ -275,7 +366,7 @@ export class MetaVisionKernel {
       fused.level !== 'critico' && this.lastLevel === 'critico' && now - this.criticalSeenAt < CRITICAL_HOLD_MS ? 'critico' : fused.level;
 
     /* ---------------- ToF de suelo · huecos y bultos ---------------- */
-    const floorCm = useWorld ? this.read(live.worldFloorCm, FLOOR_NOISE, this.floorFilter, input).value : FLOOR_EXPECTED_CM;
+    const floorCm = useWorld ? this.readFloor(live.worldFloorCm, input) : FLOOR_EXPECTED_CM;
     const floorRead = classifyFloor(floorCm);
     // Antirrebote: el estado cambia tras 2 lecturas seguidas iguales (~120 ms).
     if (floorRead.state === this.floorCandidate) this.floorCandidateCount += 1;
@@ -320,7 +411,12 @@ export class MetaVisionKernel {
       // queda reservado a la clasificación de obstáculos del manual.
       const announceOnly = ANNOUNCE_ONLY.has(label);
       const repeatMs = now - (this.announcedAt.get(label) ?? 0);
-      if (!announceOnly || repeatMs > 12000 || event.manual) {
+      // Un aviso informativo automático ("Cruce peatonal") no se repite antes de
+      // 45 s: mientras el usuario espera en el bordillo taparía la voz del semáforo.
+      // Con el semáforo a la vista, su máquina de estados ya narra el cruce:
+      // "Cruce peatonal" automático sólo taparía el color de la luz.
+      const coveredBySignal = announceOnly && !event.manual && live.signalInView;
+      if (!coveredBySignal && (!announceOnly || repeatMs > ANNOUNCE_REPEAT_MS || event.manual)) {
         this.announcedAt.set(label, now);
         logs.push({
           level: 'vision',
@@ -329,7 +425,12 @@ export class MetaVisionKernel {
         if (announceOnly) {
           // El semáforo con escena lo locuta la máquina de estados de abajo
           // (distancia + luz en una sola frase); el disparo manual sí habla.
-          if (label !== 'semaforo' || event.manual || !live.signalInView) say('semaforo', visionSpeech(label, event.distanceCm));
+          // Disparo manual con un semáforo a la vista: estado completo de la luz
+          // (antes sólo decía "Semáforo", sin color ni distancia).
+          if (label === 'semaforo' && event.manual && live.signalInView && live.signalColor) {
+            logs.push({ level: 'vision', text: '[SEMAFORO] Consulta manual del estado' });
+            say('semaforo', this.signalStatus(live.signalColor, live.signalFlashing, live.crosswalkBlocked, now, true));
+          } else if (label !== 'semaforo' || event.manual || !live.signalInView) say('semaforo', visionSpeech(label, event.distanceCm));
         } else {
           this.vision = label;
           this.visionUntil = now + 1400;
@@ -346,6 +447,12 @@ export class MetaVisionKernel {
        lente lo vio empezar. Si llegas con el verde ya encendido no sabe cuánto
        le queda, así que pide esperar el siguiente. Un auto sobre la cebra o el
        verde intermitente tienen prioridad sobre cualquier verde. */
+    /* Escenario recargado: el ciclo del semáforo empieza de nuevo y lo que se
+       observó antes (rojo visto, verde iniciado) ya no vale. */
+    if (live.signalEpoch !== this.signalEpochSeen) {
+      this.signalEpochSeen = live.signalEpoch;
+      this.resetSignalWatch();
+    }
     const color = live.signalInView ? live.signalColor : null;
     const flashing = live.signalFlashing;
     const blockedCross = live.crosswalkBlocked;
@@ -358,19 +465,26 @@ export class MetaVisionKernel {
       if (!this.signalWatching) {
         this.signalWatching = true;
         this.sawRed = color === 'rojo';
-        const meters = Math.max(1, Math.round(live.signalDistanceCm / 100));
-        const where = `Semáforo a ${meters} ${meters === 1 ? 'metro' : 'metros'}`;
-        if (color === 'rojo') sig('semaforo', `${where}, rojo, espera`, 'a la vista · rojo');
-        else if (blockedCross) sig('trafico', `${where}, auto sobre el cruce, espera`, 'a la vista · verde · cruce ocupado');
-        else if (flashing) sig('semaforo', `${where}, verde por terminar, espera`, 'a la vista · verde intermitente');
-        else {
-          sig('semaforo', `${where}, verde ya iniciado, espera el siguiente`, 'a la vista · verde sin inicio observado');
-          this.waitAdviceAt = now;
-        }
+        const text = this.signalStatus(color, flashing, blockedCross, now, true);
+        const kind: SpeechKind = color === 'verde' && blockedCross ? 'trafico' : 'semaforo';
+        sig(
+          kind,
+          text,
+          color === 'rojo'
+            ? 'a la vista · rojo'
+            : blockedCross
+              ? 'a la vista · verde · cruce ocupado'
+              : flashing
+                ? 'a la vista · verde intermitente'
+                : 'a la vista · verde sin inicio observado',
+        );
+        if (color === 'verde' && !blockedCross && !flashing) this.waitAdviceAt = now;
       } else if (color !== this.lastSignalColor) {
         if (color === 'rojo') {
           this.sawRed = true;
-          sig('semaforo', SIGNAL_SPEECH.rojo, `Luz rojo · ${SIGNAL_LOG.rojo}`);
+          // A mitad del cruce "espera" sería peligroso: hay que terminar de cruzar.
+          if (live.onCrosswalk) sig('trafico', 'Rojo, termina de cruzar', 'Luz rojo · usuario sobre el cruce');
+          else sig('semaforo', SIGNAL_SPEECH.rojo, `Luz rojo · ${SIGNAL_LOG.rojo}`);
         } else if (color === 'verde') {
           this.greenOnsetAt = this.sawRed ? now : 0;
           if (blockedCross) sig('trafico', 'Verde, pero hay un auto sobre el cruce. Espera', 'Luz verde · cruce ocupado por vehiculo');
@@ -389,7 +503,7 @@ export class MetaVisionKernel {
         sig('trafico', 'Auto sobre el cruce, espera', 'Vehiculo invade el paso de cebra');
       } else if (color === 'verde' && !blockedCross && this.lastBlocked && !flashing) {
         // Sin saber cuánto le queda al verde, sólo invita a cruzar si empezó hace poco.
-        const fresh = this.greenOnsetAt > 0 && now - this.greenOnsetAt < 3000;
+        const fresh = this.greenOnsetAt > 0 && now - this.greenOnsetAt < GREEN_FRESH_MS;
         if (fresh || live.onCrosswalk) sig('semaforo', 'Cruce despejado', 'Paso de cebra libre');
         else {
           sig('semaforo', 'Cruce despejado, pero el verde ya avanzó. Espera el siguiente', 'Paso de cebra libre · verde avanzado');
@@ -400,15 +514,10 @@ export class MetaVisionKernel {
       this.lastFlashing = flashing;
       this.lastBlocked = blockedCross;
     } else if (this.signalWatching) {
-      // Perder el semáforo de vista 2 s reinicia la observación del ciclo.
+      // Perder el semáforo de vista 4 s reinicia la observación del ciclo. Un
+      // giro breve (esquivar a alguien camino del bordillo) no la borra.
       if (this.signalLostAt === 0) this.signalLostAt = now;
-      else if (now - this.signalLostAt > 2000) {
-        this.signalWatching = false;
-        this.sawRed = false;
-        this.lastSignalColor = null;
-        this.lastFlashing = false;
-        this.lastBlocked = false;
-      }
+      else if (now - this.signalLostAt > SIGNAL_LOST_MS) this.resetSignalWatch();
     }
 
     /* El auto sobre la cebra también se avisa si el usuario ya está cruzando,
@@ -486,7 +595,8 @@ export class MetaVisionKernel {
        histéresis evita repetirla al oscilar en el borde, y el cambio de
        sensor (Ultrasonido ↔ LiDAR) ya no cuenta como aviso nuevo. */
     const enteredCritical = level === 'critico' && this.lastLevel !== 'critico';
-    const head = useWorld && live.headObstacle && level !== 'idle';
+    // Un obstáculo colgante a menos de 1.5 m se avisa aunque el usuario esté quieto.
+    const head = useWorld && live.headObstacle && (level !== 'idle' || live.headDistanceCm < HEAD_WARN_CM);
     if (enteredCritical) {
       const side = live.obstacleSide;
       if (head) say('cabeza', 'Alto, cabeza');
@@ -495,9 +605,14 @@ export class MetaVisionKernel {
     /* Obstáculo a la altura de la cabeza: el bastón no lo toca y el LiDAR bajo
        no lo ve. Aviso propio (voz + tres pips agudos) al aparecer. */
     if (head && !this.lastHead) {
-      logs.push({ level: 'critico', text: `[CABEZA] Obstaculo colgante a ${distance} cm (haz alto del HC-SR04)` });
-      if (!enteredCritical) say('cabeza', 'Cuidado, cabeza');
-      audio = { kind: 'head' };
+      const side = live.headSide;
+      const where = Math.abs(side) > 0.5 ? (side > 0 ? ', derecha' : ', izquierda') : '';
+      logs.push({
+        level: 'critico',
+        text: `[CABEZA] Obstaculo colgante a ${Math.round(live.headDistanceCm)} cm${where} (haz alto del HC-SR04)`,
+      });
+      if (!enteredCritical) say('cabeza', `Cuidado, cabeza${where}`);
+      audio = { kind: 'head', pan: side };
     }
     this.lastHead = head;
 

@@ -86,6 +86,14 @@ export function WorldHud() {
         </div>
       </div>
 
+      {t.headObstacle && (
+        <div className="head-alert" role="status">
+          <i aria-hidden="true">▲</i>
+          Obstáculo a la altura de la cabeza
+          {Math.abs(t.side) > 0.5 && <em>{t.side > 0 ? ' · derecha' : ' · izquierda'}</em>}
+        </div>
+      )}
+
       <div className={`world-readout level-${t.level}`}>
         <span className="wr-source">{t.source === '—' ? 'sin obstáculo' : t.source}</span>
         <span className="wr-value">
